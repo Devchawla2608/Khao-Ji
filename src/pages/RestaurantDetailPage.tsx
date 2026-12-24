@@ -207,7 +207,7 @@ export function RestaurantDetailPage({ slug }: { slug: string }) {
             <div>
               <p className="text-xs text-zinc-500">Min order</p>
               <p className="font-mono tabular-nums font-semibold">
-                {formatINR(restaurant.minOrderAmount)}
+                No minimum
               </p>
             </div>
             <div>

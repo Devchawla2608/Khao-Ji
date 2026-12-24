@@ -16,14 +16,30 @@ const UserSchema = new Schema(
     phone: { type: String, trim: true, sparse: true, unique: true },
     passwordHash: { type: String, select: false },
     avatarUrl: { type: String, default: '' },
+    dateOfBirth: { type: String, default: '' },
     role: {
       type: String,
       enum: ['CUSTOMER', 'RESTAURANT_OWNER', 'DELIVERY_PARTNER', 'SUPER_ADMIN'],
       default: 'CUSTOMER',
       index: true,
     },
+    adminSubRole: {
+      type: String,
+      enum: [
+        'SUPER_ADMIN',
+        'OPERATIONS_ADMIN',
+        'FINANCE_ADMIN',
+        'RESTAURANT_MANAGER',
+        'DELIVERY_OPS_MANAGER',
+        'SUPPORT_AGENT',
+        'MARKETING_MANAGER',
+        'READ_ONLY_ANALYST',
+      ],
+      default: 'SUPER_ADMIN',
+    },
     isVerified: { type: Boolean, default: false },
     isSuspended: { type: Boolean, default: false },
+    banReason: { type: String, default: '' },
     referralCode: { type: String, unique: true, sparse: true },
     referredBy: { type: Types.ObjectId, ref: 'User' },
     loyaltyPoints: { type: Number, default: 0, min: 0 },
@@ -36,6 +52,12 @@ const UserSchema = new Schema(
     fcmTokens: { type: [String], default: [] },
     resetTokenHash: { type: String, select: false },
     resetTokenExpiresAt: { type: Date, select: false },
+    tokenVersion: { type: Number, default: 0 },
+    failedLoginAttempts: { type: Number, default: 0 },
+    lockedUntil: { type: Date },
+    termsAcceptedAt: { type: Date },
+    privacyAcceptedAt: { type: Date },
+    policyVersion: { type: String, default: '2026-01' },
     lastLoginAt: { type: Date },
   },
   { timestamps: true, collection: 'users' }
@@ -103,12 +125,46 @@ const RestaurantSchema = new Schema(
     location: { type: pointSchema, required: true },
     isOpen: { type: Boolean, default: true, index: true },
     isApproved: { type: Boolean, default: false, index: true },
+    approvalStatus: {
+      type: String,
+      enum: [
+        'DRAFT',
+        'SUBMITTED',
+        'UNDER_REVIEW',
+        'DOCUMENTS_REQUIRED',
+        'REJECTED',
+        'APPROVED',
+        'SUSPENDED',
+        'DEACTIVATED',
+      ],
+      default: 'APPROVED',
+      index: true,
+    },
+    approvalRemarks: { type: String, default: '' },
+    rejectionReason: { type: String, default: '' },
+    approvalHistory: [
+      {
+        status: String,
+        remark: String,
+        by: String,
+        at: { type: Date, default: Date.now },
+      },
+    ],
+    fssaiLicense: { type: String, default: '' },
+    gstNumber: { type: String, default: '' },
+    panNumber: { type: String, default: '' },
+    bankAccountMasked: { type: String, default: '' },
+    holidayDates: { type: [String], default: [] },
+    temporaryClosureNote: { type: String, default: '' },
+    isBanned: { type: Boolean, default: false, index: true },
+    banReason: { type: String, default: '' },
     isFeatured: { type: Boolean, default: false },
     isNewlyLaunched: { type: Boolean, default: false },
     isDemo: { type: Boolean, default: false },
-    commissionPercent: { type: Number, default: 18, min: 0, max: 40 },
+    commissionPercent: { type: Number, default: 18, min: 0, max: 50 },
     offerBanner: { type: String, default: '' },
     ownerId: { type: Types.ObjectId, ref: 'RestaurantOwner' },
+    ownerUserId: { type: Types.ObjectId, ref: 'User', index: true },
   },
   { timestamps: true, collection: 'restaurants' }
 );
@@ -309,6 +365,9 @@ const OrderSchema = new Schema(
       packagingFee: { type: Number, required: true },
       deliveryFee: { type: Number, required: true },
       platformFee: { type: Number, required: true },
+      rainFee: { type: Number, default: 0 },
+      otherCharges: { type: Number, default: 0 },
+      otherChargesLabel: { type: String, default: '' },
       taxAmount: { type: Number, required: true },
       discountAmount: { type: Number, default: 0 },
       grandTotal: { type: Number, required: true },
@@ -324,6 +383,7 @@ const OrderSchema = new Schema(
       default: 'PENDING',
     },
     utrReference: { type: String, unique: true, sparse: true, trim: true },
+    deliveryOtp: { type: String, select: false },
     deliveryOtpHash: { type: String, select: false },
     etaMinutes: { type: Number, default: 32 },
     cancellationReason: { type: String },
@@ -376,16 +436,50 @@ const DeliveryPartnerSchema = new Schema(
     userId: { type: Types.ObjectId, ref: 'User', required: true, unique: true },
     vehicleType: { type: String, enum: ['BIKE', 'SCOOTER', 'EV', 'CYCLE'], default: 'BIKE' },
     vehicleNumber: { type: String, required: true, trim: true },
-    documents: [{ docType: String, url: String, verified: Boolean }],
+    area: { type: String, default: '' },
+    dob: { type: String, default: '' },
+    residentialAddress: { type: String, default: '' },
+    city: { type: String, default: '' },
+    pincode: { type: String, default: '' },
+    drivingLicenseNumber: { type: String, default: '' },
+    panNumber: { type: String, default: '' },
+    bankAccountMasked: { type: String, default: '' },
+    ifscCode: { type: String, default: '' },
+    emergencyContact: { type: String, default: '' },
+    documents: [{ docType: String, url: String, verified: Boolean, expiresAt: String }],
     verificationStatus: {
       type: String,
-      enum: ['PENDING', 'VERIFIED', 'REJECTED', 'SUSPENDED'],
+      enum: [
+        'REGISTRATION_STARTED',
+        'SUBMITTED',
+        'UNDER_REVIEW',
+        'DOCUMENTS_PENDING',
+        'PENDING',
+        'VERIFIED',
+        'APPROVED',
+        'ACTIVE',
+        'REJECTED',
+        'SUSPENDED',
+        'DEACTIVATED',
+      ],
       default: 'PENDING',
     },
+    approvalRemarks: { type: String, default: '' },
+    approvalHistory: [
+      {
+        status: String,
+        remark: String,
+        by: String,
+        at: { type: Date, default: Date.now },
+      },
+    ],
+    banReason: { type: String, default: '' },
     isOnline: { type: Boolean, default: false, index: true },
     rating: { type: Number, default: 0, min: 0, max: 5 },
     completedDeliveries: { type: Number, default: 0 },
     earningsBalance: { type: Number, default: 0 },
+    incentivesBalance: { type: Number, default: 0 },
+    penaltiesBalance: { type: Number, default: 0 },
   },
   { timestamps: true, collection: 'deliveryPartners' }
 );
@@ -546,14 +640,27 @@ const SupportTicketSchema = new Schema(
   {
     userId: { type: Types.ObjectId, ref: 'User', required: true, index: true },
     orderId: { type: Types.ObjectId, ref: 'Order' },
+    orderNumber: { type: String, default: '' },
+    reporterRole: {
+      type: String,
+      enum: ['USER', 'RESTAURANT', 'DELIVERY'],
+      default: 'USER',
+      index: true,
+    },
+    reporterName: { type: String, default: '' },
+    reporterContact: { type: String, default: '' },
     subject: { type: String, required: true },
     description: { type: String, required: true },
     category: {
       type: String,
-      enum: ['ORDER_ISSUE', 'PAYMENT', 'REFUND', 'ACCOUNT', 'PARTNER_ONBOARDING'],
+      enum: ['ORDER_ISSUE', 'PAYMENT', 'REFUND', 'ACCOUNT', 'PARTNER_ONBOARDING', 'FOOD_QUALITY', 'DELIVERY_DELAY', 'APP_ISSUE'],
       default: 'ORDER_ISSUE',
     },
     status: { type: String, enum: ['OPEN', 'IN_PROGRESS', 'RESOLVED', 'CLOSED'], default: 'OPEN' },
+    priority: { type: String, enum: ['LOW', 'MEDIUM', 'HIGH', 'URGENT'], default: 'MEDIUM' },
+    assignedTo: { type: String, default: '' },
+    escalated: { type: Boolean, default: false },
+    adminNote: { type: String, default: '' },
   },
   { timestamps: true, collection: 'supportTickets' }
 );
@@ -584,6 +691,90 @@ const PartnerInquirySchema = new Schema(
     status: { type: String, enum: ['PENDING', 'APPROVED', 'REJECTED'], default: 'PENDING' },
   },
   { timestamps: true, collection: 'partnerInquiries' }
+);
+
+// 27. platformSettings (singleton dynamic fee & commission configuration)
+const PlatformSettingsSchema = new Schema(
+  {
+    key: { type: String, default: 'default', unique: true },
+    defaultCommissionPercent: { type: Number, default: 18, min: 0, max: 50 },
+    platformFeeFixed: { type: Number, default: 7, min: 0, max: 200 },
+    platformFeePercent: { type: Number, default: 0, min: 0, max: 25 },
+    gstPercent: { type: Number, default: 5, min: 0, max: 28 },
+    baseDeliveryFee: { type: Number, default: 29, min: 0, max: 200 },
+    perKmDeliveryFee: { type: Number, default: 8, min: 0, max: 100 },
+    freeDeliveryThreshold: { type: Number, default: 499, min: 0, max: 10000 },
+    rainModeEnabled: { type: Boolean, default: false },
+    rainFee: { type: Number, default: 20, min: 0, max: 200 },
+    otherChargesEnabled: { type: Boolean, default: false },
+    otherChargesLabel: { type: String, default: 'Handling / Surge fee', maxlength: 60 },
+    otherChargesAmount: { type: Number, default: 0, min: 0, max: 500 },
+    deliveryPartnerPayoutMin: { type: Number, default: 30, min: 0, max: 500 },
+    codEnabled: { type: Boolean, default: false },
+    codMaxOrderAmount: { type: Number, default: 1500, min: 0, max: 50000 },
+    updatedBy: { type: String, default: '' },
+  },
+  { timestamps: true, collection: 'platformSettings' }
+);
+
+// 28. financialLedger (immutable append-only double-entry audit log — never mutate or delete)
+const FinancialLedgerSchema = new Schema(
+  {
+    orderId: { type: Types.ObjectId, ref: 'Order', index: true },
+    orderNumber: { type: String, default: '', index: true },
+    type: {
+      type: String,
+      enum: [
+        'CUSTOMER_PAYMENT_VERIFIED',
+        'PLATFORM_COMMISSION',
+        'PLATFORM_FEE',
+        'DELIVERY_EARNING',
+        'DELIVERY_INCENTIVE',
+        'DELIVERY_PENALTY',
+        'COD_COLLECTED',
+        'REFUND_INITIATED',
+        'REFUND_PROCESSED',
+        'RESTAURANT_PAYOUT',
+        'MANUAL_ADJUSTMENT',
+      ],
+      required: true,
+      index: true,
+    },
+    direction: { type: String, enum: ['CREDIT', 'DEBIT'], required: true },
+    amountPaise: { type: Number, required: true, min: 0 },
+    currency: { type: String, default: 'INR' },
+    reference: { type: String, default: '' },
+    note: { type: String, required: true, maxlength: 400 },
+    actorId: { type: Types.ObjectId, ref: 'User' },
+  },
+  { timestamps: true, collection: 'financialLedger' }
+);
+
+// 29. deliveryZones (city, pincode & surge/fee rules)
+const DeliveryZoneSchema = new Schema(
+  {
+    city: { type: String, required: true, trim: true },
+    pincode: { type: String, required: true, unique: true, trim: true },
+    areaName: { type: String, required: true, trim: true },
+    baseDeliveryFee: { type: Number, default: 29, min: 0 },
+    perKmFee: { type: Number, default: 8, min: 0 },
+    surgeFee: { type: Number, default: 0, min: 0 },
+    maxDistanceKm: { type: Number, default: 8, min: 1 },
+    etaMins: { type: Number, default: 35, min: 10 },
+    isActive: { type: Boolean, default: true, index: true },
+  },
+  { timestamps: true, collection: 'deliveryZones' }
+);
+
+// 30. platformContent (CMS: policies, FAQ, contact, banners)
+const PlatformContentSchema = new Schema(
+  {
+    key: { type: String, required: true, unique: true, trim: true },
+    title: { type: String, required: true, trim: true },
+    body: { type: String, default: '' },
+    updatedBy: { type: String, default: 'system' },
+  },
+  { timestamps: true, collection: 'platformContent' }
 );
 
 export const Models = {
@@ -629,6 +820,14 @@ export const Models = {
   AuditLog: mongoose.models.AuditLog || mongoose.model('AuditLog', AuditLogSchema),
   PartnerInquiry:
     mongoose.models.PartnerInquiry || mongoose.model('PartnerInquiry', PartnerInquirySchema),
+  PlatformSettings:
+    mongoose.models.PlatformSettings || mongoose.model('PlatformSettings', PlatformSettingsSchema),
+  FinancialLedger:
+    mongoose.models.FinancialLedger || mongoose.model('FinancialLedger', FinancialLedgerSchema),
+  DeliveryZone:
+    mongoose.models.DeliveryZone || mongoose.model('DeliveryZone', DeliveryZoneSchema),
+  PlatformContent:
+    mongoose.models.PlatformContent || mongoose.model('PlatformContent', PlatformContentSchema),
 };
 
 export const COLLECTION_NAMES = [
@@ -657,4 +856,8 @@ export const COLLECTION_NAMES = [
   'platformCommissions',
   'supportTickets',
   'auditLogs',
+  'platformSettings',
+  'financialLedger',
+  'deliveryZones',
+  'platformContent',
 ];

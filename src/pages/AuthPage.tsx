@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { MailCheck } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { apiFetch } from '../lib/api';
+import { ApiError, apiFetch } from '../lib/api';
 import type { User } from '../lib/types';
 
 export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
@@ -10,10 +11,20 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [termsAccepted, setTermsAccepted] = useState(false);
   const [referralCode, setReferralCode] = useState('');
   const [otp, setOtp] = useState('');
   const [otpSent, setOtpSent] = useState(false);
   const [previewOtp, setPreviewOtp] = useState<string | null>(null);
+
+  // Email verification step (blocks unverified accounts from signing in)
+  const [verifyPendingEmail, setVerifyPendingEmail] = useState<string | null>(null);
+  const [emailCode, setEmailCode] = useState('');
+  const [emailVerifyNotice, setEmailVerifyNotice] = useState('');
+  const [devEmailCode, setDevEmailCode] = useState<string | null>(null);
+  const [resendCooldown, setResendCooldown] = useState(0);
+
   const [resetRequested, setResetRequested] = useState(false);
   const [resetToken, setResetToken] = useState('');
   const [devResetToken, setDevResetToken] = useState<string | null>(null);
@@ -21,31 +32,133 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const t = setTimeout(() => setResendCooldown((c) => Math.max(0, c - 1)), 1000);
+    return () => clearTimeout(t);
+  }, [resendCooldown]);
+
   const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setSubmitting(true);
     try {
-      const endpoint = mode === 'login' ? '/api/auth/login' : '/api/auth/register';
-      const body =
-        mode === 'login'
-          ? { email, password }
-          : {
-              name,
-              email,
-              phone: phone.trim() || undefined,
-              password,
-              referralCode: referralCode.trim().toUpperCase() || undefined,
-            };
-      const res = await apiFetch<{ token: string; user: User }>(endpoint, {
+      if (mode === 'login') {
+        const res = await apiFetch<{ token: string; user: User }>('/api/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({ email, password }),
+        });
+        setSession(res.token, res.user);
+        toast(`Welcome back, ${res.user.name}`, 'success');
+        navigate('/');
+        return;
+      }
+
+      if (password !== confirmPassword) {
+        setError('Passwords do not match.');
+        setSubmitting(false);
+        return;
+      }
+      if (!termsAccepted) {
+        setError('Please accept the Terms & Conditions and Privacy Policy.');
+        setSubmitting(false);
+        return;
+      }
+
+      const res = await apiFetch<{
+        requiresVerification?: boolean;
+        email?: string;
+        sent?: boolean;
+        message?: string;
+        devPreviewCode?: string;
+        token?: string;
+        user?: User;
+      }>('/api/auth/register', {
         method: 'POST',
-        body: JSON.stringify(body),
+        body: JSON.stringify({
+          name,
+          email,
+          phone: phone.trim() || undefined,
+          password,
+          termsAccepted: true,
+          policyVersion: '2026-01',
+          referralCode: referralCode.trim().toUpperCase() || undefined,
+        }),
       });
+
+      if (res.requiresVerification) {
+        const target = (res.email || email).trim().toLowerCase();
+        setVerifyPendingEmail(target);
+        setEmailVerifyNotice(res.message || `Enter the 6-digit code sent to ${target}.`);
+        setDevEmailCode(res.devPreviewCode || null);
+        setEmailCode('');
+        setResendCooldown(60);
+        toast('Verify your email to activate your account.', 'info');
+        return;
+      }
+
+      if (res.token && res.user) {
+        setSession(res.token, res.user);
+        toast('Account created!', 'success');
+        navigate('/');
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'EMAIL_NOT_VERIFIED') {
+        const target = email.trim().toLowerCase();
+        setVerifyPendingEmail(target);
+        setEmailVerifyNotice('Your email is not verified yet. Click "Resend code" to receive a 6-digit code.');
+        setDevEmailCode(null);
+        setEmailCode('');
+        setError('');
+        toast('Please verify your email before signing in.', 'info');
+      } else {
+        setError(err instanceof Error ? err.message : 'Authentication failed.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleVerifyEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!verifyPendingEmail) return;
+    setError('');
+    setSubmitting(true);
+    try {
+      const res = await apiFetch<{ token: string; user: User }>('/api/auth/email/verify', {
+        method: 'POST',
+        body: JSON.stringify({ email: verifyPendingEmail, code: emailCode.trim() }),
+      });
+      setVerifyPendingEmail(null);
+      setDevEmailCode(null);
       setSession(res.token, res.user);
-      toast(mode === 'login' ? `Welcome back, ${res.user.name}` : 'Account created!', 'success');
+      toast(`Email verified! Welcome, ${res.user.name}.`, 'success');
       navigate('/');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed.');
+      setError(err instanceof Error ? err.message : 'Invalid verification code.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleResendEmailCode = async () => {
+    if (!verifyPendingEmail || resendCooldown > 0) return;
+    setError('');
+    setSubmitting(true);
+    try {
+      const res = await apiFetch<{ sent?: boolean; message: string; devPreviewCode?: string }>(
+        '/api/auth/email/resend',
+        {
+          method: 'POST',
+          body: JSON.stringify({ email: verifyPendingEmail }),
+        }
+      );
+      setEmailVerifyNotice(res.message);
+      setDevEmailCode(res.devPreviewCode || null);
+      setResendCooldown(60);
+      toast(res.message, 'info');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not resend verification code.');
     } finally {
       setSubmitting(false);
     }
@@ -136,6 +249,83 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
     }
   };
 
+  // Dedicated Email Verification View
+  if (verifyPendingEmail) {
+    return (
+      <div className="max-w-md mx-auto px-4 py-14">
+        <div className="p-8 rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-5">
+          <div className="flex items-start gap-3">
+            <MailCheck className="w-6 h-6 text-[#D9480F] shrink-0 mt-0.5" />
+            <div>
+              <h1 className="font-display text-2xl font-bold">Verify your email</h1>
+              <p className="mt-1 text-sm text-zinc-500">
+                Enter the 6-digit verification code for{' '}
+                <span className="font-medium text-zinc-900 dark:text-zinc-100 break-all">
+                  {verifyPendingEmail}
+                </span>
+              </p>
+            </div>
+          </div>
+
+          {emailVerifyNotice && (
+            <p className="text-xs text-zinc-600 dark:text-zinc-400 p-3 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800">
+              {emailVerifyNotice}
+            </p>
+          )}
+
+          {devEmailCode && (
+            <p className="text-xs p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 font-mono">
+              Preview code (configure SMTP secrets for real emails): <strong>{devEmailCode}</strong>
+            </p>
+          )}
+
+          <form onSubmit={handleVerifyEmail} className="space-y-4">
+            <input
+              type="text"
+              inputMode="numeric"
+              required
+              maxLength={6}
+              value={emailCode}
+              onChange={(e) => setEmailCode(e.target.value.replace(/\D/g, ''))}
+              placeholder="Enter 6-digit code"
+              className="w-full px-3.5 py-2.5 text-center text-lg font-mono tracking-[0.4em] rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+            />
+            {error && <p className="text-xs text-red-700 dark:text-red-400">{error}</p>}
+            <button
+              type="submit"
+              disabled={submitting || emailCode.trim().length !== 6}
+              className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] disabled:opacity-60 rounded-lg"
+            >
+              {submitting ? 'Verifying...' : 'Verify Email & Sign In'}
+            </button>
+          </form>
+
+          <div className="flex items-center justify-between pt-2 text-xs">
+            <button
+              type="button"
+              disabled={submitting || resendCooldown > 0}
+              onClick={handleResendEmailCode}
+              className="font-semibold text-[#D9480F] hover:underline disabled:text-zinc-400 disabled:no-underline"
+            >
+              {resendCooldown > 0 ? `Resend code (${resendCooldown}s)` : 'Resend code'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setVerifyPendingEmail(null);
+                setDevEmailCode(null);
+                setError('');
+              }}
+              className="text-zinc-500 hover:underline"
+            >
+              Use a different email
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="max-w-md mx-auto px-4 py-14">
       <div className="p-8 rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-6">
@@ -150,6 +340,8 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
           <p className="mt-1 text-sm text-zinc-500">
             {authTab === 'forgot'
               ? 'Request a one-time reset token and choose a new password.'
+              : mode === 'register'
+              ? 'We will send a 6-digit verification code to confirm your email.'
               : 'Save addresses, track orders, and earn loyalty rewards.'}
           </p>
         </div>
@@ -312,13 +504,44 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
               className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
             />
             {mode === 'register' && (
-              <input
-                type="text"
-                value={referralCode}
-                onChange={(e) => setReferralCode(e.target.value.toUpperCase())}
-                placeholder="Referral code (optional · earn +50 pts)"
-                className="w-full px-3.5 py-2.5 text-sm font-mono uppercase rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-              />
+              <>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Confirm password"
+                  className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+                />
+                <input
+                  type="text"
+                  value={referralCode}
+                  onChange={(e) => setReferralCode(e.target.value.toUpperCase())}
+                  placeholder="Referral code (optional · earn +50 pts)"
+                  className="w-full px-3.5 py-2.5 text-sm font-mono uppercase rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+                />
+                <label className="flex items-start gap-2.5 text-xs text-zinc-600 dark:text-zinc-400 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    required
+                    checked={termsAccepted}
+                    onChange={(e) => setTermsAccepted(e.target.checked)}
+                    className="mt-0.5 accent-[#D9480F]"
+                  />
+                  <span>
+                    I accept Khao Ji&apos;s{' '}
+                    <span className="font-medium text-zinc-900 dark:text-zinc-200">
+                      Terms &amp; Conditions
+                    </span>{' '}
+                    and{' '}
+                    <span className="font-medium text-zinc-900 dark:text-zinc-200">
+                      Privacy Policy
+                    </span>{' '}
+                    (v2026-01).
+                  </span>
+                </label>
+              </>
             )}
 
             {mode === 'login' && (
@@ -343,7 +566,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
               disabled={submitting}
               className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] disabled:opacity-60 rounded-lg transition-colors"
             >
-              {submitting ? 'Please wait...' : mode === 'login' ? 'Sign in' : 'Create account'}
+              {submitting ? 'Please wait...' : mode === 'login' ? 'Sign in' : 'Create account & verify email'}
             </button>
           </form>
         ) : (

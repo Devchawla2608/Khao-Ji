@@ -5,6 +5,8 @@ export interface User {
   name: string;
   email?: string;
   phone?: string;
+  avatarUrl?: string;
+  dateOfBirth?: string;
   role: UserRole;
   isVerified: boolean;
   referralCode: string;
@@ -89,6 +91,10 @@ export interface Restaurant {
     coordinates: [number, number]; // [lng, lat]
   };
   isOpen: boolean;
+  isApproved?: boolean;
+  isBanned?: boolean;
+  banReason?: string;
+  commissionPercent?: number;
   isFeatured: boolean;
   isNewlyLaunched: boolean;
   isDemo: boolean;
@@ -145,6 +151,9 @@ export interface CartState {
     packagingFee: number;
     deliveryFee: number;
     platformFee: number;
+    rainFee?: number;
+    otherCharges?: number;
+    otherChargesLabel?: string;
     taxAmount: number;
     discountAmount: number;
     grandTotal: number;
@@ -213,6 +222,7 @@ export interface Order {
   paymentStatus: string;
   utrReference?: string;
   etaMinutes: number;
+  deliveryOtp?: string;
   cancellationReason?: string;
   hasReview?: boolean;
   createdAt: string;
@@ -253,6 +263,7 @@ export interface HealthInfo {
     cloudinary: boolean;
     fcm: boolean;
     smsOtp: boolean;
+    smtp?: boolean;
     googleMaps: boolean;
   };
   upi: {

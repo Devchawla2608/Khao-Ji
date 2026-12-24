@@ -69,6 +69,9 @@ export interface DemoRestaurant {
   };
   isOpen: boolean;
   isApproved: boolean;
+  isBanned?: boolean;
+  banReason?: string;
+  commissionPercent?: number;
   isFeatured: boolean;
   isNewlyLaunched: boolean;
   isDemo: boolean;

@@ -1,10 +1,12 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, ChefHat, Plus, RefreshCw, Store, XCircle } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AlertTriangle, Bell, CheckCircle2, ChefHat, Download, Pencil, Plus, RefreshCw, Star, Store, Trash2, XCircle } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { apiFetch, formatINR } from '../lib/api';
 import type { MenuItem, Order, Restaurant } from '../lib/types';
 import { ImageUploadField } from '../components/ImageUploadField';
 import { DietMark } from '../components/UI';
+import { RestaurantAnalyticsPanel, RestaurantSettingsPanel } from '../components/PartnerExtraPanels';
+import { downloadSafeCsv } from '../components/AdminFinancePanels';
 
 export function RestaurantDashboardPage() {
   const { user, health, navigate, toast } = useApp();
@@ -13,7 +15,10 @@ export function RestaurantDashboardPage() {
   const [selectedRestId, setSelectedRestId] = useState<string>('');
   const [menu, setMenu] = useState<MenuItem[]>([]);
   const [loading, setLoading] = useState(false);
-  const [tab, setTab] = useState<'orders' | 'menu'>('orders');
+  const [tab, setTab] = useState<'orders' | 'menu' | 'analytics' | 'settings'>('orders');
+  const [rejectReasons, setRejectReasons] = useState<Record<string, string>>({});
+  const [newOrderCount, setNewOrderCount] = useState(0);
+  const knownOrderIdsRef = useRef<Set<string> | null>(null);
 
   // New dish form
   const [dishName, setDishName] = useState('');
@@ -24,7 +29,9 @@ export function RestaurantDashboardPage() {
   const [dishSpice, setDishSpice] = useState<'Mild' | 'Medium' | 'Spicy' | 'None'>('Medium');
   const [dishPrep, setDishPrep] = useState('20');
   const [dishImage, setDishImage] = useState('');
+  const [editingDishId, setEditingDishId] = useState<string | null>(null);
   const [savingDish, setSavingDish] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Partner onboarding fallback form
   const [applyName, setApplyName] = useState('');
@@ -36,20 +43,31 @@ export function RestaurantDashboardPage() {
 
   const authorized = user && ['RESTAURANT_OWNER', 'SUPER_ADMIN'].includes(user.role);
 
-  const loadOverview = useCallback(async () => {
+  const loadOverview = useCallback(async (silent = false) => {
     if (!authorized) return;
-    setLoading(true);
+    if (!silent) setLoading(true);
     try {
       const res = await apiFetch<{ restaurants: Restaurant[]; orders: Order[] }>(
         '/api/restaurant/overview'
       );
+      const nextIds = new Set(res.orders.map((o) => o.id));
+      if (knownOrderIdsRef.current !== null) {
+        const fresh = res.orders.filter((o) => !knownOrderIdsRef.current!.has(o.id));
+        if (fresh.length > 0) {
+          setNewOrderCount((c) => c + fresh.length);
+          toast(`New order received: ${fresh[0].orderNumber}`, 'info');
+        }
+      }
+      knownOrderIdsRef.current = nextIds;
       setRestaurants(res.restaurants);
       setOrders(res.orders);
       setSelectedRestId((prev) => prev || res.restaurants[0]?.id || '');
     } catch (err) {
-      toast(err instanceof Error ? err.message : 'Unable to load kitchen dashboard', 'error');
+      if (!silent) {
+        toast(err instanceof Error ? err.message : 'Unable to load kitchen dashboard', 'error');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [authorized, toast]);
 
@@ -67,8 +85,17 @@ export function RestaurantDashboardPage() {
   );
 
   useEffect(() => {
-    loadOverview();
+    loadOverview(false);
   }, [loadOverview]);
+
+  useEffect(() => {
+    if (!authorized) return;
+    const timer = setInterval(() => {
+      loadOverview(true);
+      setNowMs(Date.now());
+    }, 6000);
+    return () => clearInterval(timer);
+  }, [authorized, loadOverview]);
 
   useEffect(() => {
     if (selectedRestId) loadMenu(selectedRestId);
@@ -98,14 +125,44 @@ export function RestaurantDashboardPage() {
     status: 'ACCEPTED' | 'PREPARING' | 'READY' | 'REJECTED'
   ) => {
     try {
+      const note = status === 'REJECTED' ? (rejectReasons[orderId] || '').trim() || undefined : undefined;
       const res = await apiFetch<{ order: Order }>(`/api/restaurant/orders/${orderId}/status`, {
         method: 'POST',
-        body: JSON.stringify({ status }),
+        body: JSON.stringify({ status, ...(note ? { note } : {}) }),
       });
       setOrders((prev) => prev.map((o) => (o.id === orderId ? res.order : o)));
-      toast(`Order updated to ${status}`, 'success');
+      toast(
+        status === 'READY'
+          ? 'Order marked Ready — online delivery partners alerted!'
+          : `Order updated to ${status}`,
+        'success'
+      );
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Could not update order status', 'error');
+    }
+  };
+
+  const handleToggleBestseller = async (item: MenuItem) => {
+    try {
+      const next = !item.isBestseller;
+      await apiFetch(`/api/restaurant/menu/${item.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isBestseller: next }),
+      });
+      setMenu((prev) => prev.map((i) => (i.id === item.id ? { ...i, isBestseller: next } : i)));
+      toast(`${item.name} ${next ? 'marked' : 'unmarked'} as bestseller`, 'info');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Unable to update item', 'error');
+    }
+  };
+
+  const handleDeleteDish = async (item: MenuItem) => {
+    try {
+      await apiFetch(`/api/restaurant/menu/${item.id}`, { method: 'DELETE' });
+      setMenu((prev) => prev.filter((i) => i.id !== item.id));
+      toast(`${item.name} removed from menu`, 'info');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Unable to delete item', 'error');
     }
   };
 
@@ -123,32 +180,95 @@ export function RestaurantDashboardPage() {
     }
   };
 
+  const resetDishForm = () => {
+    setEditingDishId(null);
+    setDishName('');
+    setDishCategory('Main Course');
+    setDishDesc('');
+    setDishPrice('');
+    setDishVeg(true);
+    setDishSpice('Medium');
+    setDishPrep('20');
+    setDishImage('');
+  };
+
+  const startEditDish = (item: MenuItem) => {
+    setEditingDishId(item.id);
+    setDishName(item.name);
+    setDishCategory(item.categoryName || 'Main Course');
+    setDishDesc(item.description || '');
+    setDishPrice(String(item.price));
+    setDishVeg(Boolean(item.isVeg));
+    setDishSpice(item.spiceLevel || 'Medium');
+    setDishPrep(String(item.prepTimeMins || 20));
+    setDishImage(item.imageUrl || '');
+  };
+
+  const handleExportMenuCsv = () => {
+    if (menu.length === 0) {
+      toast('No menu items to export yet.', 'info');
+      return;
+    }
+    const slug = (selectedRestaurant?.slug || selectedRestaurant?.name || 'restaurant')
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-');
+    downloadSafeCsv(
+      `khao-ji-menu-${slug}.csv`,
+      ['Name', 'Category', 'Price (INR)', 'Veg', 'Spice Level', 'Prep Mins', 'Available', 'Bestseller', 'Description'],
+      menu.map((item) => [
+        item.name,
+        item.categoryName,
+        item.price,
+        item.isVeg ? 'Veg' : 'Non-Veg',
+        item.spiceLevel,
+        item.prepTimeMins,
+        item.isAvailable ? 'Yes' : 'No',
+        item.isBestseller ? 'Yes' : 'No',
+        item.description || '',
+      ])
+    );
+    toast('Menu exported to CSV', 'success');
+  };
+
   const handleCreateDish = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedRestId) return;
     setSavingDish(true);
     try {
-      const res = await apiFetch<{ item: MenuItem }>(`/api/restaurant/${selectedRestId}/menu`, {
-        method: 'POST',
-        body: JSON.stringify({
-          name: dishName.trim(),
-          categoryName: dishCategory.trim() || 'Main Course',
-          description: dishDesc.trim(),
-          imageUrl: dishImage,
-          price: Number(dishPrice),
-          isVeg: dishVeg,
-          spiceLevel: dishSpice,
-          prepTimeMins: Number(dishPrep) || 20,
-        }),
-      });
-      setMenu((prev) => [res.item, ...prev]);
-      setDishName('');
-      setDishDesc('');
-      setDishPrice('');
-      setDishImage('');
-      toast(`${res.item.name} added to menu`, 'success');
+      const payload = {
+        name: dishName.trim(),
+        categoryName: dishCategory.trim() || 'Main Course',
+        description: dishDesc.trim(),
+        imageUrl: dishImage,
+        price: Number(dishPrice),
+        isVeg: dishVeg,
+        spiceLevel: dishSpice,
+        prepTimeMins: Number(dishPrep) || 20,
+      };
+      if (editingDishId) {
+        await apiFetch(`/api/restaurant/menu/${editingDishId}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        });
+        setMenu((prev) =>
+          prev.map((i) => (i.id === editingDishId ? { ...i, ...payload } : i))
+        );
+        resetDishForm();
+        toast(`${payload.name} updated`, 'success');
+      } else {
+        const res = await apiFetch<{ item: MenuItem }>(`/api/restaurant/${selectedRestId}/menu`, {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        setMenu((prev) => [res.item, ...prev]);
+        resetDishForm();
+        toast(`${res.item.name} added to menu`, 'success');
+      }
     } catch (err) {
-      toast(err instanceof Error ? err.message : 'Unable to add menu item', 'error');
+      toast(
+        err instanceof Error ? err.message : editingDishId ? 'Unable to update menu item' : 'Unable to add menu item',
+        'error'
+      );
     } finally {
       setSavingDish(false);
     }
@@ -329,7 +449,7 @@ export function RestaurantDashboardPage() {
       )}
 
       {/* Tabs */}
-      <div className="flex gap-6 border-b border-zinc-200 dark:border-zinc-800 text-sm font-medium">
+      <div className="flex flex-wrap gap-6 border-b border-zinc-200 dark:border-zinc-800 text-sm font-medium">
         <button
           type="button"
           onClick={() => setTab('orders')}
@@ -350,37 +470,128 @@ export function RestaurantDashboardPage() {
               : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:hover:text-white'
           }`}
         >
-          Menu & Photo Uploads ({menu.length})
+          Menu &amp; Photo Uploads ({menu.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('analytics')}
+          className={`pb-3 border-b-2 transition-colors ${
+            tab === 'analytics'
+              ? 'border-[#D9480F] text-[#D9480F]'
+              : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:hover:text-white'
+          }`}
+        >
+          Analytics &amp; Financials
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('settings')}
+          className={`pb-3 border-b-2 transition-colors ${
+            tab === 'settings'
+              ? 'border-[#D9480F] text-[#D9480F]'
+              : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:hover:text-white'
+          }`}
+        >
+          Kitchen Settings
         </button>
       </div>
 
-      {tab === 'orders' ? (
+      {tab === 'analytics' && selectedRestaurant ? (
+        <RestaurantAnalyticsPanel restaurantId={selectedRestaurant.id} toast={toast} />
+      ) : tab === 'settings' && selectedRestaurant ? (
+        <RestaurantSettingsPanel
+          restaurantId={selectedRestaurant.id}
+          initialPrep={selectedRestaurant.avgPrepTimeMins || 25}
+          initialMinOrder={selectedRestaurant.minOrderAmount || 0}
+          initialRadius={selectedRestaurant.deliveryRadiusKm || 6}
+          initialPackaging={selectedRestaurant.packagingFee || 10}
+          initialPhone={selectedRestaurant.contactPhone || ''}
+          initialOffer={selectedRestaurant.offerBanner || ''}
+          toast={toast}
+        />
+      ) : tab === 'orders' ? (
         <section className="space-y-3">
+          {newOrderCount > 0 && (
+            <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 flex items-center justify-between text-xs text-amber-950 dark:text-amber-100">
+              <span className="inline-flex items-center gap-2 font-semibold">
+                <Bell className="w-4 h-4 text-amber-700 dark:text-amber-400" />
+                {newOrderCount} new incoming order{newOrderCount > 1 ? 's' : ''} arrived!
+              </span>
+              <button
+                type="button"
+                onClick={() => setNewOrderCount(0)}
+                className="underline font-medium"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
           {kitchenOrders.length === 0 ? (
             <div className="p-8 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-500 text-center">
-              No orders for this kitchen yet.
+              No orders for this kitchen yet. Auto-refreshes every 6 seconds.
             </div>
           ) : (
-            kitchenOrders.map((order) => (
+            kitchenOrders.map((order) => {
+              const waitedMs = nowMs - new Date(order.createdAt).getTime();
+              const isOverdueAccept = order.status === 'PLACED' && waitedMs > 180_000;
+              const waitedMins = Math.max(1, Math.floor(waitedMs / 60_000));
+              return (
               <div
                 key={order.id}
-                className="p-5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 flex flex-col md:flex-row md:items-center justify-between gap-4"
+                className={`p-5 rounded-xl bg-white dark:bg-zinc-900 border flex flex-col md:flex-row md:items-center justify-between gap-4 ${
+                  isOverdueAccept
+                    ? 'border-red-400 dark:border-red-700 ring-1 ring-red-200 dark:ring-red-900/60'
+                    : 'border-zinc-200 dark:border-zinc-800'
+                }`}
               >
                 <div className="space-y-1">
-                  <p className="font-mono text-sm font-semibold">
-                    {order.orderNumber} · {formatINR(order.pricing.grandTotal)}
-                  </p>
+                  {isOverdueAccept && (
+                    <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 px-2.5 py-0.5 rounded-md mb-1">
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      Acceptance overdue ({waitedMins} min waiting — please accept or reject now)
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="font-mono text-sm font-semibold">
+                      {order.orderNumber} · {formatINR(order.pricing.grandTotal)}
+                    </p>
+                    <span
+                      className={`text-[11px] font-semibold px-2 py-0.5 rounded ${
+                        order.paymentStatus === 'PAID'
+                          ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                          : order.paymentStatus === 'FAILED'
+                          ? 'bg-red-50 text-red-700 dark:bg-red-950/50 dark:text-red-300'
+                          : 'bg-amber-50 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
+                      }`}
+                    >
+                      {order.paymentStatus === 'PAID'
+                        ? 'UPI Paid ✓'
+                        : order.paymentStatus === 'FAILED'
+                        ? 'Payment Failed'
+                        : 'UPI Verifying'}
+                    </span>
+                  </div>
                   <p className="text-xs text-zinc-500">
                     {order.items.map((i) => `${i.quantity}× ${i.name}`).join(', ')}
                   </p>
                   <p className="text-xs text-zinc-500">
                     Status: <span className="font-medium text-zinc-900 dark:text-zinc-100">{order.status}</span> ·{' '}
-                    {order.paymentMethod} ({order.paymentStatus.replace(/_/g, ' ')})
+                    {order.fulfillmentType}
+                    {order.utrReference ? ` · UTR ${order.utrReference}` : ''}
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2 shrink-0">
                   {order.status === 'PLACED' && (
                     <>
+                      <input
+                        type="text"
+                        placeholder="Reject reason (optional)"
+                        value={rejectReasons[order.id] || ''}
+                        onChange={(e) =>
+                          setRejectReasons((prev) => ({ ...prev, [order.id]: e.target.value }))
+                        }
+                        className="w-40 px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+                      />
                       <button
                         type="button"
                         onClick={() => handleOrderStatus(order.id, 'ACCEPTED')}
@@ -407,17 +618,21 @@ export function RestaurantDashboardPage() {
                     </button>
                   )}
                   {order.status === 'PREPARING' && (
-                    <button
-                      type="button"
-                      onClick={() => handleOrderStatus(order.id, 'READY')}
-                      className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 rounded-lg"
-                    >
-                      Mark Food Ready
-                    </button>
+                    <div className="flex flex-col items-end gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handleOrderStatus(order.id, 'READY')}
+                        className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 rounded-lg"
+                      >
+                        Mark Food Ready
+                      </button>
+                      <span className="text-[10px] text-zinc-500">Alerts delivery partners</span>
+                    </div>
                   )}
                 </div>
               </div>
-            ))
+              );
+            })
           )}
         </section>
       ) : (
@@ -426,9 +641,28 @@ export function RestaurantDashboardPage() {
             onSubmit={handleCreateDish}
             className="p-6 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-4 h-fit"
           >
-            <h2 className="font-display text-lg font-semibold inline-flex items-center gap-2">
-              <Plus className="w-4 h-4 text-[#D9480F]" /> Add New Dish
-            </h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-lg font-semibold inline-flex items-center gap-2">
+                {editingDishId ? (
+                  <>
+                    <Pencil className="w-4 h-4 text-[#D9480F]" /> Edit Dish
+                  </>
+                ) : (
+                  <>
+                    <Plus className="w-4 h-4 text-[#D9480F]" /> Add New Dish
+                  </>
+                )}
+              </h2>
+              {editingDishId && (
+                <button
+                  type="button"
+                  onClick={resetDishForm}
+                  className="text-xs font-medium text-zinc-500 hover:text-zinc-900 dark:hover:text-white"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
             <input
               type="text"
               required
@@ -502,15 +736,37 @@ export function RestaurantDashboardPage() {
               disabled={savingDish}
               className="w-full py-2.5 text-sm font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] disabled:opacity-60 rounded-lg"
             >
-              {savingDish ? 'Saving dish...' : 'Save Dish'}
+              {savingDish
+                ? editingDishId
+                  ? 'Updating dish...'
+                  : 'Saving dish...'
+                : editingDishId
+                ? 'Update Dish'
+                : 'Save Dish'}
             </button>
           </form>
 
           <div className="lg:col-span-2 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs text-zinc-500">
+                {menu.length} dish{menu.length === 1 ? '' : 'es'} in menu
+              </p>
+              <button
+                type="button"
+                onClick={handleExportMenuCsv}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800"
+              >
+                <Download className="w-3.5 h-3.5" /> Export Menu CSV
+              </button>
+            </div>
             {menu.map((item) => (
               <div
                 key={item.id}
-                className="p-4 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-4"
+                className={`p-4 rounded-xl bg-white dark:bg-zinc-900 border flex items-center justify-between gap-4 ${
+                  editingDishId === item.id
+                    ? 'border-[#D9480F] ring-1 ring-[#D9480F]/30'
+                    : 'border-zinc-200 dark:border-zinc-800'
+                }`}
               >
                 <div className="flex items-center gap-3 min-w-0">
                   {item.imageUrl ? (
@@ -530,17 +786,48 @@ export function RestaurantDashboardPage() {
                     </p>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => handleToggleDish(item)}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-lg shrink-0 ${
-                    item.isAvailable
-                      ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
-                      : 'bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400'
-                  }`}
-                >
-                  {item.isAvailable ? 'In Stock' : 'Out of Stock'}
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleBestseller(item)}
+                    title={item.isBestseller ? 'Remove bestseller tag' : 'Mark bestseller'}
+                    className={`p-1.5 rounded-lg border ${
+                      item.isBestseller
+                        ? 'border-amber-300 bg-amber-50 text-amber-600 dark:bg-amber-950/40 dark:border-amber-700'
+                        : 'border-zinc-200 dark:border-zinc-700 text-zinc-400'
+                    }`}
+                  >
+                    <Star className={`w-3.5 h-3.5 ${item.isBestseller ? 'fill-current' : ''}`} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleDish(item)}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-lg shrink-0 ${
+                      item.isAvailable
+                        ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                        : 'bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400'
+                    }`}
+                  >
+                    {item.isAvailable ? 'In Stock' : 'Out of Stock'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => startEditDish(item)}
+                    title="Edit dish"
+                    aria-label="Edit dish"
+                    className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-500 hover:text-[#D9480F]"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteDish(item)}
+                    aria-label="Delete dish"
+                    className="p-1.5 rounded-lg text-zinc-400 hover:text-red-600"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
             ))}
           </div>

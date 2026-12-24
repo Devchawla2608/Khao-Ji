@@ -3,7 +3,7 @@ import { CheckCircle2, Lock, ShieldCheck, XCircle } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { apiFetch } from '../lib/api';
 import type { Order, User } from '../lib/types';
-import { AdminCrudPanels } from '../components/AdminCrudPanels';
+import { AdminCrudPanels, type AdminTab } from '../components/AdminCrudPanels';
 
 interface PortalSummary {
   summary: {
@@ -61,6 +61,7 @@ export function PortalPage({
   const [adminOrders, setAdminOrders] = useState<Order[]>([]);
   const [inquiries, setInquiries] = useState<Inquiry[]>([]);
   const [verifyingOrderId, setVerifyingOrderId] = useState<string | null>(null);
+  const [adminTab, setAdminTab] = useState<AdminTab>('orders');
 
   const isSuperAdmin = user?.role === 'SUPER_ADMIN';
 
@@ -110,10 +111,10 @@ export function PortalPage({
         'Database collections (deliveryPartners, deliveryAssignments, deliveryLocations with 2dsphere index) are provisioned. Partner verification, live GPS sharing, and earnings UI is scheduled for Phase 3.',
     },
     admin: {
-      phase: 'Admin Access',
+      phase: 'Super Admin',
       title: 'Super Admin Console',
       subtitle:
-        'Manage platform operations and manually verify customer Direct UPI (12-digit UTR) transfers against your bank statement.',
+        'Manage delivery agents, restaurants, bans, all orders, complaints, transactions, earnings, commissions, fees, coupons, refunds & payouts.',
     },
   }[portal];
 
@@ -247,7 +248,7 @@ export function PortalPage({
   );
 
   return (
-    <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-10">
+    <div className={`${portal === 'admin' ? 'max-w-7xl' : 'max-w-5xl'} mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8`}>
       <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
         <div className="space-y-2">
           <p className="text-xs font-medium text-[#D9480F]">{meta.phase}</p>
@@ -459,21 +460,56 @@ export function PortalPage({
             </div>
           )}
 
-          {/* Quick Links to Operations Dashboards */}
-          <div className="flex flex-wrap gap-3 pt-2">
+          {/* Quick Links to Operations Dashboards & Key Admin Sections */}
+          <div className="flex flex-wrap gap-2.5 pt-2">
+            <button
+              type="button"
+              onClick={() => setAdminTab('delivery')}
+              className="px-3.5 py-2 text-xs font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] rounded-lg"
+            >
+              Manage Delivery Agents
+            </button>
+            <button
+              type="button"
+              onClick={() => setAdminTab('orders')}
+              className="px-3.5 py-2 text-xs font-semibold border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 rounded-lg"
+            >
+              All Orders
+            </button>
+            <button
+              type="button"
+              onClick={() => setAdminTab('complaints')}
+              className="px-3.5 py-2 text-xs font-semibold border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 rounded-lg"
+            >
+              Complaints
+            </button>
+            <button
+              type="button"
+              onClick={() => setAdminTab('earnings')}
+              className="px-3.5 py-2 text-xs font-semibold border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 rounded-lg"
+            >
+              My Earnings
+            </button>
+            <button
+              type="button"
+              onClick={() => setAdminTab('fees')}
+              className="px-3.5 py-2 text-xs font-semibold border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 rounded-lg"
+            >
+              Edit Fees & Commissions
+            </button>
             <button
               type="button"
               onClick={() => navigate('/restaurant-dashboard')}
-              className="px-4 py-2 text-xs font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] rounded-lg"
+              className="px-3.5 py-2 text-xs font-medium text-zinc-600 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 rounded-lg"
             >
-              Open Restaurant Operations
+              Restaurant Ops
             </button>
             <button
               type="button"
               onClick={() => navigate('/delivery-dashboard')}
-              className="px-4 py-2 text-xs font-semibold border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 rounded-lg"
+              className="px-3.5 py-2 text-xs font-medium text-zinc-600 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 rounded-lg"
             >
-              Open Delivery Fleet Dashboard
+              Fleet Ops
             </button>
           </div>
 
@@ -530,12 +566,17 @@ export function PortalPage({
             )}
           </div>
 
-          {/* Full Admin CRUD Console */}
+          {/* Full Admin Control Center */}
           <AdminCrudPanels
             orders={adminOrders}
+            activeTab={adminTab}
+            onTabChange={setAdminTab}
             cloudinaryEnabled={Boolean(health?.integrations?.cloudinary)}
             toast={toast}
             onDataChanged={loadSummary}
+            onOrdersChanged={loadAdminOrders}
+            onVerifyPayment={handleVerifyPayment}
+            verifyingOrderId={verifyingOrderId}
           />
         </section>
       )}

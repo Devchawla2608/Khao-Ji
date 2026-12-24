@@ -154,6 +154,33 @@ export function Layout({ children }: { children: React.ReactNode }) {
           </button>
 
           <div className="flex items-center gap-4 shrink-0">
+            {user?.role === 'DELIVERY_PARTNER' && (
+              <button
+                type="button"
+                onClick={() => navigate('/delivery-dashboard')}
+                className="text-xs font-semibold text-[#D9480F] hover:underline whitespace-nowrap shrink-0"
+              >
+                Delivery Panel
+              </button>
+            )}
+            {user?.role === 'RESTAURANT_OWNER' && (
+              <button
+                type="button"
+                onClick={() => navigate('/restaurant-dashboard')}
+                className="text-xs font-semibold text-[#D9480F] hover:underline whitespace-nowrap shrink-0"
+              >
+                Kitchen Panel
+              </button>
+            )}
+            {user?.role === 'SUPER_ADMIN' && (
+              <button
+                type="button"
+                onClick={() => navigate('/admin')}
+                className="text-xs font-semibold text-[#D9480F] hover:underline whitespace-nowrap shrink-0"
+              >
+                Admin Console
+              </button>
+            )}
             <button
               type="button"
               onClick={() => navigate('/search')}

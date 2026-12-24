@@ -19,8 +19,18 @@ export interface StoredUser {
   email?: string;
   phone?: string;
   passwordHash?: string;
+  avatarUrl?: string;
+  dateOfBirth?: string;
   role: UserRole;
   isVerified: boolean;
+  isSuspended?: boolean;
+  banReason?: string;
+  tokenVersion?: number;
+  failedLoginAttempts?: number;
+  lockedUntil?: string;
+  termsAcceptedAt?: string;
+  privacyAcceptedAt?: string;
+  policyVersion?: string;
   referralCode: string;
   loyaltyPoints: number;
   notificationSettings: {
@@ -112,6 +122,9 @@ export interface StoredOrder {
     packagingFee: number;
     deliveryFee: number;
     platformFee: number;
+    rainFee?: number;
+    otherCharges?: number;
+    otherChargesLabel?: string;
     taxAmount: number;
     discountAmount: number;
     grandTotal: number;
@@ -122,6 +135,8 @@ export interface StoredOrder {
   etaMinutes: number;
   deliveryPartnerUserId?: string;
   deliveryLocation?: { lat: number; lng: number; updatedAt: string };
+  deliveryOtp?: string;
+  deliveryOtpHash?: string;
   cancellationReason?: string;
   hasReview?: boolean;
   createdAt: string;
@@ -165,7 +180,7 @@ export interface PartnerInquiry {
 }
 
 // Ephemeral preview store (used strictly when MONGODB_URI is not yet configured)
-const mem = {
+export const mem = {
   users: [] as StoredUser[],
   addresses: [] as StoredAddress[],
   carts: {} as Record<string, StoredCart>,
@@ -174,6 +189,7 @@ const mem = {
   reviews: [] as StoredReview[],
   notifications: [] as StoredNotification[],
   otps: {} as Record<string, { otpHash: string; expiresAt: number; attempts: number; lastSentAt: number }>,
+  emailVerifications: {} as Record<string, { codeHash: string; expiresAt: number; attempts: number; lastSentAt: number }>,
   partnerInquiries: [] as PartnerInquiry[],
   partnerOnline: {} as Record<string, boolean>,
   fcmTokens: {} as Record<string, string[]>,
@@ -212,11 +228,14 @@ function normalizeMongoRestaurant(doc: any): DemoRestaurant {
     location: doc.location,
     isOpen: Boolean(doc.isOpen),
     isApproved: Boolean(doc.isApproved),
+    isBanned: Boolean(doc.isBanned),
+    banReason: doc.banReason || '',
+    commissionPercent: typeof doc.commissionPercent === 'number' ? doc.commissionPercent : 18,
     isFeatured: Boolean(doc.isFeatured),
     isNewlyLaunched: Boolean(doc.isNewlyLaunched),
     isDemo: Boolean(doc.isDemo),
     offerBanner: doc.offerBanner || '',
-    operatingHours: doc.isOpen ? 'Open now' : 'Closed',
+    operatingHours: doc.isBanned ? 'Suspended' : doc.isOpen ? 'Open now' : 'Closed',
   };
 }
 
@@ -242,10 +261,10 @@ export const Store = {
     let base: DemoRestaurant[];
 
     if (useMongo()) {
-      const docs = await Models.Restaurant.find({ isApproved: true }).lean();
-      base = docs.length > 0 ? docs.map(normalizeMongoRestaurant) : DEMO_RESTAURANTS;
+      const docs = await Models.Restaurant.find({ isApproved: true, isBanned: { $ne: true } }).lean();
+      base = docs.length > 0 ? docs.map(normalizeMongoRestaurant) : DEMO_RESTAURANTS.filter((r) => !r.isBanned);
     } else {
-      base = DEMO_RESTAURANTS;
+      base = DEMO_RESTAURANTS.filter((r) => !r.isBanned && r.isApproved !== false);
     }
 
     const userLat = filters.lat ?? APP_CONFIG.defaultCenter.lat;
@@ -322,7 +341,7 @@ export const Store = {
     let items: DemoMenuItem[] = [];
 
     if (useMongo()) {
-      const doc = await Models.Restaurant.findOne({ slug, isApproved: true }).lean();
+      const doc = await Models.Restaurant.findOne({ slug, isApproved: true, isBanned: { $ne: true } }).lean();
       if (doc) {
         restaurant = normalizeMongoRestaurant(doc);
         const [cats, foodDocs] = await Promise.all([
@@ -360,7 +379,7 @@ export const Store = {
     }
 
     if (!restaurant) {
-      restaurant = DEMO_RESTAURANTS.find((r) => r.slug === slug) || null;
+      restaurant = DEMO_RESTAURANTS.find((r) => r.slug === slug && !r.isBanned) || null;
       if (restaurant) {
         items = DEMO_MENU_ITEMS.filter((i) => i.restaurantId === restaurant!.id);
       }
@@ -561,6 +580,70 @@ export const Store = {
     return list.find((c) => c.code === normalized) || null;
   },
 
+  async findCouponMetaByCode(code: string): Promise<{
+    coupon: DemoCoupon;
+    validFrom: string;
+    usageLimit: number;
+    usedCount: number;
+  } | null> {
+    const normalized = code.trim().toUpperCase();
+    if (useMongo()) {
+      const doc: any = await Models.Coupon.findOne({ code: normalized }).lean();
+      if (doc) {
+        return {
+          coupon: {
+            id: String(doc._id),
+            code: doc.code,
+            title: doc.title,
+            description: doc.description,
+            discountType: doc.discountType,
+            discountValue: doc.discountValue,
+            minOrderAmount: doc.minOrderAmount || 0,
+            maxDiscountAmount: doc.maxDiscountAmount || 0,
+            firstOrderOnly: Boolean(doc.firstOrderOnly),
+            restaurantId: doc.restaurantId ? String(doc.restaurantId) : undefined,
+            validUntil: new Date(doc.validUntil).toISOString(),
+            isActive: Boolean(doc.isActive),
+          },
+          validFrom: doc.validFrom ? new Date(doc.validFrom).toISOString() : new Date(0).toISOString(),
+          usageLimit: Number(doc.usageLimit || 10000),
+          usedCount: Number(doc.usedCount || 0),
+        };
+      }
+    }
+    const found = DEMO_COUPONS.find((c) => c.code === normalized);
+    if (!found) return null;
+    return {
+      coupon: found,
+      validFrom: new Date(0).toISOString(),
+      usageLimit: 10000,
+      usedCount: 0,
+    };
+  },
+
+  async incrementCouponUsage(code: string): Promise<void> {
+    const normalized = code.trim().toUpperCase();
+    if (!normalized) return;
+    if (useMongo()) {
+      await Models.Coupon.findOneAndUpdate(
+        { code: normalized },
+        { $inc: { usedCount: 1 } }
+      ).catch(() => {});
+    }
+  },
+
+  async countUserActiveOrders(userId: string): Promise<number> {
+    if (useMongo() && /^[a-f0-9]{24}$/i.test(userId)) {
+      return Models.Order.countDocuments({
+        userId,
+        status: { $nin: ['CANCELLED', 'REJECTED'] },
+      });
+    }
+    return mem.orders.filter(
+      (o) => o.userId === userId && !['CANCELLED', 'REJECTED'].includes(o.status)
+    ).length;
+  },
+
   // ---------------- USERS & AUTH ----------------
   async findUserByEmail(email: string): Promise<StoredUser | null> {
     const normalized = email.trim().toLowerCase();
@@ -573,8 +656,18 @@ export const Store = {
         email: doc.email,
         phone: doc.phone,
         passwordHash: doc.passwordHash,
+        avatarUrl: doc.avatarUrl || '',
+        dateOfBirth: doc.dateOfBirth || '',
         role: doc.role,
         isVerified: Boolean(doc.isVerified),
+        isSuspended: Boolean(doc.isSuspended),
+        banReason: doc.banReason || '',
+        tokenVersion: Number(doc.tokenVersion || 0),
+        failedLoginAttempts: Number(doc.failedLoginAttempts || 0),
+        lockedUntil: doc.lockedUntil ? new Date(doc.lockedUntil).toISOString() : undefined,
+        termsAcceptedAt: doc.termsAcceptedAt ? new Date(doc.termsAcceptedAt).toISOString() : undefined,
+        privacyAcceptedAt: doc.privacyAcceptedAt ? new Date(doc.privacyAcceptedAt).toISOString() : undefined,
+        policyVersion: doc.policyVersion || undefined,
         referralCode: doc.referralCode || '',
         loyaltyPoints: doc.loyaltyPoints || 0,
         notificationSettings: doc.notificationSettings || {
@@ -599,8 +692,18 @@ export const Store = {
         name: doc.name,
         email: doc.email,
         phone: doc.phone,
+        avatarUrl: doc.avatarUrl || '',
+        dateOfBirth: doc.dateOfBirth || '',
         role: doc.role,
         isVerified: Boolean(doc.isVerified),
+        isSuspended: Boolean(doc.isSuspended),
+        banReason: doc.banReason || '',
+        tokenVersion: Number(doc.tokenVersion || 0),
+        failedLoginAttempts: Number(doc.failedLoginAttempts || 0),
+        lockedUntil: doc.lockedUntil ? new Date(doc.lockedUntil).toISOString() : undefined,
+        termsAcceptedAt: doc.termsAcceptedAt ? new Date(doc.termsAcceptedAt).toISOString() : undefined,
+        privacyAcceptedAt: doc.privacyAcceptedAt ? new Date(doc.privacyAcceptedAt).toISOString() : undefined,
+        policyVersion: doc.policyVersion || undefined,
         referralCode: doc.referralCode || '',
         loyaltyPoints: doc.loyaltyPoints || 0,
         notificationSettings: doc.notificationSettings || {
@@ -624,8 +727,49 @@ export const Store = {
         name: doc.name,
         email: doc.email,
         phone: doc.phone,
+        avatarUrl: doc.avatarUrl || '',
+        dateOfBirth: doc.dateOfBirth || '',
         role: doc.role,
         isVerified: Boolean(doc.isVerified),
+        isSuspended: Boolean(doc.isSuspended),
+        banReason: doc.banReason || '',
+        tokenVersion: Number(doc.tokenVersion || 0),
+        failedLoginAttempts: Number(doc.failedLoginAttempts || 0),
+        lockedUntil: doc.lockedUntil ? new Date(doc.lockedUntil).toISOString() : undefined,
+        termsAcceptedAt: doc.termsAcceptedAt ? new Date(doc.termsAcceptedAt).toISOString() : undefined,
+        privacyAcceptedAt: doc.privacyAcceptedAt ? new Date(doc.privacyAcceptedAt).toISOString() : undefined,
+        policyVersion: doc.policyVersion || undefined,
+        referralCode: doc.referralCode || '',
+        loyaltyPoints: doc.loyaltyPoints || 0,
+        notificationSettings: doc.notificationSettings || {
+          orderUpdates: true,
+          promotions: true,
+          securityAlerts: true,
+          pushEnabled: false,
+        },
+        createdAt: new Date(doc.createdAt).toISOString(),
+      };
+    }
+    return mem.users.find((u) => u.id === id) || null;
+  },
+
+  async findUserByIdWithPassword(id: string): Promise<StoredUser | null> {
+    if (useMongo() && /^[a-f0-9]{24}$/i.test(id)) {
+      const doc: any = await Models.User.findById(id).select('+passwordHash').lean();
+      if (!doc) return null;
+      return {
+        id: String(doc._id),
+        name: doc.name,
+        email: doc.email,
+        phone: doc.phone,
+        passwordHash: doc.passwordHash,
+        avatarUrl: doc.avatarUrl || '',
+        dateOfBirth: doc.dateOfBirth || '',
+        role: doc.role,
+        isVerified: Boolean(doc.isVerified),
+        isSuspended: Boolean(doc.isSuspended),
+        banReason: doc.banReason || '',
+        tokenVersion: Number(doc.tokenVersion || 0),
         referralCode: doc.referralCode || '',
         loyaltyPoints: doc.loyaltyPoints || 0,
         notificationSettings: doc.notificationSettings || {
@@ -647,6 +791,9 @@ export const Store = {
     passwordHash?: string;
     role?: UserRole;
     isVerified?: boolean;
+    termsAcceptedAt?: string;
+    privacyAcceptedAt?: string;
+    policyVersion?: string;
   }): Promise<StoredUser> {
     const referralCode = generateReferralCode(input.name);
     if (useMongo()) {
@@ -657,6 +804,11 @@ export const Store = {
         passwordHash: input.passwordHash,
         role: input.role || 'CUSTOMER',
         isVerified: Boolean(input.isVerified),
+        tokenVersion: 0,
+        failedLoginAttempts: 0,
+        termsAcceptedAt: input.termsAcceptedAt ? new Date(input.termsAcceptedAt) : undefined,
+        privacyAcceptedAt: input.privacyAcceptedAt ? new Date(input.privacyAcceptedAt) : undefined,
+        policyVersion: input.policyVersion || '2026-01',
         referralCode,
         loyaltyPoints: 50, // Welcome bonus
       });
@@ -667,6 +819,11 @@ export const Store = {
         phone: doc.phone,
         role: doc.role,
         isVerified: doc.isVerified,
+        tokenVersion: 0,
+        failedLoginAttempts: 0,
+        termsAcceptedAt: doc.termsAcceptedAt ? new Date(doc.termsAcceptedAt).toISOString() : undefined,
+        privacyAcceptedAt: doc.privacyAcceptedAt ? new Date(doc.privacyAcceptedAt).toISOString() : undefined,
+        policyVersion: doc.policyVersion,
         referralCode: doc.referralCode,
         loyaltyPoints: doc.loyaltyPoints,
         notificationSettings: doc.notificationSettings,
@@ -681,6 +838,11 @@ export const Store = {
       passwordHash: input.passwordHash,
       role: input.role || 'CUSTOMER',
       isVerified: Boolean(input.isVerified),
+      tokenVersion: 0,
+      failedLoginAttempts: 0,
+      termsAcceptedAt: input.termsAcceptedAt,
+      privacyAcceptedAt: input.privacyAcceptedAt,
+      policyVersion: input.policyVersion || '2026-01',
       referralCode,
       loyaltyPoints: 50,
       notificationSettings: {
@@ -695,11 +857,89 @@ export const Store = {
     return user;
   },
 
+  async incrementTokenVersion(userId: string): Promise<number> {
+    if (useMongo() && /^[a-f0-9]{24}$/i.test(userId)) {
+      const doc: any = await Models.User.findByIdAndUpdate(
+        userId,
+        { $inc: { tokenVersion: 1 } },
+        { new: true }
+      ).select('tokenVersion').lean();
+      return Number(doc?.tokenVersion || 1);
+    }
+    const u = mem.users.find((x) => x.id === userId);
+    if (!u) return 1;
+    u.tokenVersion = Number(u.tokenVersion || 0) + 1;
+    return u.tokenVersion;
+  },
+
+  async recordFailedLogin(userId: string, maxAttempts = 5, lockMs = 15 * 60_000): Promise<{ attempts: number; lockedUntil?: string }> {
+    if (useMongo() && /^[a-f0-9]{24}$/i.test(userId)) {
+      const doc: any = await Models.User.findByIdAndUpdate(
+        userId,
+        { $inc: { failedLoginAttempts: 1 } },
+        { new: true }
+      ).select('failedLoginAttempts lockedUntil').lean();
+      const attempts = Number(doc?.failedLoginAttempts || 1);
+      if (attempts >= maxAttempts) {
+        const lockedDate = new Date(Date.now() + lockMs);
+        await Models.User.findByIdAndUpdate(userId, { $set: { lockedUntil: lockedDate } });
+        return { attempts, lockedUntil: lockedDate.toISOString() };
+      }
+      return { attempts };
+    }
+    const u = mem.users.find((x) => x.id === userId);
+    if (!u) return { attempts: 1 };
+    u.failedLoginAttempts = Number(u.failedLoginAttempts || 0) + 1;
+    if (u.failedLoginAttempts >= maxAttempts) {
+      u.lockedUntil = new Date(Date.now() + lockMs).toISOString();
+    }
+    return { attempts: u.failedLoginAttempts, lockedUntil: u.lockedUntil };
+  },
+
+  async clearFailedLogins(userId: string): Promise<void> {
+    if (useMongo() && /^[a-f0-9]{24}$/i.test(userId)) {
+      await Models.User.findByIdAndUpdate(userId, {
+        $set: { failedLoginAttempts: 0 },
+        $unset: { lockedUntil: 1 },
+      }).catch(() => {});
+      return;
+    }
+    const u = mem.users.find((x) => x.id === userId);
+    if (u) {
+      u.failedLoginAttempts = 0;
+      u.lockedUntil = undefined;
+    }
+  },
+
+  async updateUserPassword(userId: string, passwordHash: string): Promise<number> {
+    if (useMongo() && /^[a-f0-9]{24}$/i.test(userId)) {
+      const doc: any = await Models.User.findByIdAndUpdate(
+        userId,
+        {
+          $set: { passwordHash, failedLoginAttempts: 0 },
+          $unset: { lockedUntil: 1 },
+          $inc: { tokenVersion: 1 },
+        },
+        { new: true }
+      ).select('tokenVersion').lean();
+      return Number(doc?.tokenVersion || 1);
+    }
+    const u = mem.users.find((x) => x.id === userId);
+    if (!u) return 1;
+    u.passwordHash = passwordHash;
+    u.failedLoginAttempts = 0;
+    u.lockedUntil = undefined;
+    u.tokenVersion = Number(u.tokenVersion || 0) + 1;
+    return u.tokenVersion;
+  },
+
   async updateUser(
     id: string,
     patch: {
       name?: string;
       phone?: string;
+      avatarUrl?: string;
+      dateOfBirth?: string;
       notificationSettings?: Partial<StoredUser['notificationSettings']>;
     }
   ): Promise<StoredUser | null> {
@@ -707,6 +947,8 @@ export const Store = {
       const update: any = {};
       if (patch.name) update.name = patch.name;
       if (patch.phone) update.phone = patch.phone;
+      if (typeof patch.avatarUrl === 'string') update.avatarUrl = patch.avatarUrl;
+      if (typeof patch.dateOfBirth === 'string') update.dateOfBirth = patch.dateOfBirth;
       if (patch.notificationSettings) {
         for (const [k, v] of Object.entries(patch.notificationSettings)) {
           update[`notificationSettings.${k}`] = v;
@@ -719,6 +961,8 @@ export const Store = {
     if (!user) return null;
     if (patch.name) user.name = patch.name;
     if (patch.phone) user.phone = patch.phone;
+    if (typeof patch.avatarUrl === 'string') user.avatarUrl = patch.avatarUrl;
+    if (typeof patch.dateOfBirth === 'string') user.dateOfBirth = patch.dateOfBirth;
     if (patch.notificationSettings) {
       user.notificationSettings = { ...user.notificationSettings, ...patch.notificationSettings };
     }
@@ -810,6 +1054,43 @@ export const Store = {
   },
 
   otpStore: mem.otps,
+  emailVerificationStore: mem.emailVerifications,
+
+  async setUserVerified(userId: string): Promise<StoredUser | null> {
+    if (useMongo() && /^[a-f0-9]{24}$/i.test(userId)) {
+      const doc: any = await Models.User.findByIdAndUpdate(
+        userId,
+        { $set: { isVerified: true } },
+        { new: true }
+      ).lean();
+      if (!doc) return null;
+      return {
+        id: String(doc._id),
+        name: doc.name,
+        email: doc.email,
+        phone: doc.phone,
+        passwordHash: doc.passwordHash,
+        role: doc.role,
+        isVerified: Boolean(doc.isVerified),
+        isSuspended: Boolean(doc.isSuspended),
+        banReason: doc.banReason || '',
+        tokenVersion: Number(doc.tokenVersion || 0),
+        referralCode: doc.referralCode || '',
+        loyaltyPoints: Number(doc.loyaltyPoints || 0),
+        notificationSettings: doc.notificationSettings || {
+          orderUpdates: true,
+          promotions: true,
+          securityAlerts: true,
+          pushEnabled: true,
+        },
+        createdAt: new Date(doc.createdAt).toISOString(),
+      };
+    }
+    const found = mem.users.find((u) => u.id === userId);
+    if (!found) return null;
+    found.isVerified = true;
+    return found;
+  },
 
   // ---------------- CARTS (MongoDB persisted when connected) ----------------
   async getCart(ownerKey: string): Promise<StoredCart> {
@@ -924,6 +1205,52 @@ export const Store = {
     return created;
   },
 
+  async updateAddress(
+    userId: string,
+    addressId: string,
+    patch: Partial<Omit<StoredAddress, 'id' | 'userId'>>
+  ): Promise<StoredAddress | null> {
+    if (patch.isDefault) {
+      if (useMongo() && /^[a-f0-9]{24}$/i.test(userId)) {
+        await Models.UserAddress.updateMany({ userId }, { $set: { isDefault: false } });
+      } else {
+        for (const a of mem.addresses) {
+          if (a.userId === userId) a.isDefault = false;
+        }
+      }
+    }
+    if (useMongo() && /^[a-f0-9]{24}$/i.test(addressId)) {
+      const d: any = await Models.UserAddress.findOneAndUpdate(
+        { _id: addressId, userId },
+        { $set: patch },
+        { new: true }
+      ).lean();
+      if (!d) return null;
+      return {
+        id: String(d._id),
+        userId: String(d.userId),
+        label: d.label,
+        recipientName: d.recipientName,
+        phone: d.phone,
+        houseNumber: d.houseNumber,
+        apartment: d.apartment || '',
+        floor: d.floor || '',
+        street: d.street,
+        landmark: d.landmark || '',
+        city: d.city,
+        state: d.state,
+        pincode: d.pincode,
+        deliveryInstructions: d.deliveryInstructions || '',
+        location: d.location,
+        isDefault: Boolean(d.isDefault),
+      };
+    }
+    const addr = mem.addresses.find((a) => a.id === addressId && a.userId === userId);
+    if (!addr) return null;
+    Object.assign(addr, patch);
+    return addr;
+  },
+
   async deleteAddress(userId: string, addressId: string): Promise<boolean> {
     if (useMongo() && /^[a-f0-9]{24}$/i.test(addressId)) {
       const res = await Models.UserAddress.deleteOne({ _id: addressId, userId });
@@ -993,10 +1320,14 @@ export const Store = {
         paymentMethod: order.paymentMethod,
         paymentStatus: order.paymentStatus,
         utrReference: order.utrReference,
+        deliveryOtp: order.deliveryOtp,
+        deliveryOtpHash: order.deliveryOtpHash,
         etaMinutes: order.etaMinutes,
       });
+      const safe = { ...order };
+      delete safe.deliveryOtpHash;
       return {
-        ...order,
+        ...safe,
         id: String(doc._id),
         createdAt: new Date(doc.createdAt).toISOString(),
         updatedAt: new Date(doc.updatedAt).toISOString(),
@@ -1011,6 +1342,23 @@ export const Store = {
     };
     mem.orders.unshift(created);
     return created;
+  },
+
+  async getOrderSecurityFields(id: string): Promise<{ deliveryOtp?: string; deliveryOtpHash?: string } | null> {
+    if (useMongo() && /^[a-f0-9]{24}$/i.test(id)) {
+      const d: any = await Models.Order.findById(id).select('+deliveryOtp deliveryOtpHash').lean();
+      if (!d) return null;
+      return {
+        deliveryOtp: d.deliveryOtp || undefined,
+        deliveryOtpHash: d.deliveryOtpHash || undefined,
+      };
+    }
+    const o = mem.orders.find((x) => x.id === id);
+    if (!o) return null;
+    return {
+      deliveryOtp: o.deliveryOtp,
+      deliveryOtpHash: o.deliveryOtpHash,
+    };
   },
 
   async listOrdersByUser(userId: string): Promise<StoredOrder[]> {
@@ -1108,12 +1456,16 @@ export const Store = {
         paymentStatus: d.paymentStatus,
         utrReference: d.utrReference,
         etaMinutes: d.etaMinutes || 30,
+        deliveryPartnerUserId: d.deliveryPartnerUserId ? String(d.deliveryPartnerUserId) : undefined,
         cancellationReason: d.cancellationReason,
         createdAt: new Date(d.createdAt).toISOString(),
         updatedAt: new Date(d.updatedAt).toISOString(),
       };
     }
-    return mem.orders.find((o) => o.id === id) || null;
+    const found = mem.orders.find((o) => o.id === id);
+    if (!found) return null;
+    const { deliveryOtp: _o, deliveryOtpHash: _h, ...safe } = found;
+    return safe;
   },
 
   async isUtrUsed(utr: string, excludeOrderId?: string): Promise<boolean> {
@@ -1258,6 +1610,22 @@ export const Store = {
     for (const n of mem.notifications) {
       if (n.userId === userId) n.isRead = true;
     }
+  },
+
+  async listUserIdsByRole(roles: UserRole[]): Promise<string[]> {
+    if (useMongo()) {
+      const docs: any[] = await Models.User.find({
+        role: { $in: roles },
+        isSuspended: { $ne: true },
+      })
+        .select('_id')
+        .limit(500)
+        .lean();
+      return docs.map((d) => String(d._id));
+    }
+    return mem.users
+      .filter((u) => roles.includes(u.role) && !u.isSuspended)
+      .map((u) => u.id);
   },
 
   // ---------------- RESTAURANT & DELIVERY PORTAL OPERATIONS ----------------

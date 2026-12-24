@@ -61,21 +61,46 @@ export function OrdersPage({ orderId }: { orderId?: string }) {
     }
   }, [user, orderId]);
 
-  // Real-time SSE updates on active order detail view
+  // Real-time SSE updates using short-lived signed stream ticket + fallback polling
   useEffect(() => {
     if (!orderId || !user) return;
-    const es = new EventSource(`/api/orders/${encodeURIComponent(orderId)}/stream`);
-    es.onmessage = (evt) => {
-      try {
-        const parsed = JSON.parse(evt.data);
-        if (parsed && parsed.id === orderId) {
-          setDetail(parsed);
-        }
-      } catch {
-        // ignore ping
-      }
+    let cancelled = false;
+    let es: EventSource | null = null;
+    const poll = setInterval(() => {
+      apiFetch<{ order: Order }>(`/api/orders/${orderId}`)
+        .then((d) => {
+          if (!cancelled) setDetail(d.order);
+        })
+        .catch(() => {});
+    }, 10_000);
+
+    apiFetch<{ ticket: string; uid: string }>(`/api/orders/${encodeURIComponent(orderId)}/stream-token`, {
+      method: 'POST',
+    })
+      .then(({ ticket, uid }) => {
+        if (cancelled) return;
+        const url = `/api/orders/${encodeURIComponent(orderId)}/stream?uid=${encodeURIComponent(uid)}&ticket=${encodeURIComponent(ticket)}`;
+        es = new EventSource(url);
+        es.onmessage = (evt) => {
+          try {
+            const parsed = JSON.parse(evt.data);
+            if (parsed && parsed.id === orderId) {
+              setDetail((prev) => ({ ...(prev || parsed), ...parsed }));
+            }
+          } catch {
+            // ignore ping
+          }
+        };
+      })
+      .catch(() => {
+        // Fallback polling continues cleanly if SSE cannot initialize
+      });
+
+    return () => {
+      cancelled = true;
+      clearInterval(poll);
+      es?.close();
     };
-    return () => es.close();
   }, [orderId, user]);
 
   const handleCancel = async () => {
@@ -199,6 +224,8 @@ export function OrdersPage({ orderId }: { orderId?: string }) {
     <div><span>Packaging Fee</span><span>&#8377;${escapeHtml(Number(p.packagingFee || 0).toFixed(2))}</span></div>
     <div><span>Delivery Fee</span><span>&#8377;${escapeHtml(Number(p.deliveryFee || 0).toFixed(2))}</span></div>
     <div><span>Platform Fee</span><span>&#8377;${escapeHtml(Number(p.platformFee || 0).toFixed(2))}</span></div>
+    ${Number(p.rainFee || 0) > 0 ? `<div><span>Rain Surge Fee</span><span>&#8377;${escapeHtml(Number(p.rainFee).toFixed(2))}</span></div>` : ''}
+    ${Number(p.otherCharges || 0) > 0 ? `<div><span>${escapeHtml(p.otherChargesLabel || 'Other Charges')}</span><span>&#8377;${escapeHtml(Number(p.otherCharges).toFixed(2))}</span></div>` : ''}
     <div><span>CGST (${escapeHtml(p.cgstRate || '2.5%')})</span><span>&#8377;${escapeHtml(Number(p.cgstAmount || 0).toFixed(2))}</span></div>
     <div><span>SGST (${escapeHtml(p.sgstRate || '2.5%')})</span><span>&#8377;${escapeHtml(Number(p.sgstAmount || 0).toFixed(2))}</span></div>
     ${Number(p.discountAmount || 0) > 0 ? `<div style="color:#047857;"><span>Discount</span><span>-&#8377;${escapeHtml(Number(p.discountAmount).toFixed(2))}</span></div>` : ''}
@@ -377,6 +404,25 @@ export function OrdersPage({ orderId }: { orderId?: string }) {
           </section>
         )}
 
+        {/* 4-Digit Delivery Handover OTP (only visible to order owner & admin during active handover) */}
+        {detail.deliveryOtp &&
+          detail.fulfillmentType === 'DELIVERY' &&
+          ['READY', 'PARTNER_ASSIGNED', 'PICKED_UP', 'ON_THE_WAY'].includes(detail.status) && (
+            <section className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <p className="text-xs font-semibold text-emerald-800 dark:text-emerald-300">
+                  Delivery Handover OTP
+                </p>
+                <p className="text-xs text-emerald-900/80 dark:text-emerald-200/80 mt-0.5">
+                  Share this 4-digit code with your delivery partner only after receiving your order.
+                </p>
+              </div>
+              <span className="font-mono text-2xl font-bold tracking-[0.25em] text-emerald-900 dark:text-emerald-100 bg-white dark:bg-zinc-900 px-4 py-1.5 rounded-lg border border-emerald-200 dark:border-emerald-700 self-start sm:self-auto">
+                {detail.deliveryOtp}
+              </span>
+            </section>
+          )}
+
         {/* Direct UPI QR & UTR Submission Card */}
         {detail.paymentMethod === 'DIRECT_UPI' && detail.status !== 'CANCELLED' && (
           <UpiPaymentCard
@@ -404,7 +450,7 @@ export function OrdersPage({ orderId }: { orderId?: string }) {
               restaurantName={detail.restaurantSnapshot.name}
             />
             <p className="text-xs text-zinc-500">
-              Live delivery partner GPS pin appears automatically once a verified partner shares active trip location (Phase 3). No simulated driver coordinates are displayed.
+              Live delivery partner updates appear automatically as soon as your rider accepts pickup and shares location.
             </p>
           </div>
 
@@ -429,15 +475,30 @@ export function OrdersPage({ orderId }: { orderId?: string }) {
                 <span className="font-mono tabular-nums">{formatINR(detail.pricing.subtotal)}</span>
               </div>
               <div className="flex justify-between text-zinc-500">
-                <span>Fees & GST</span>
+                <span>Packaging & Delivery</span>
                 <span className="font-mono tabular-nums">
-                  {formatINR(
-                    detail.pricing.packagingFee +
-                      detail.pricing.deliveryFee +
-                      detail.pricing.platformFee +
-                      detail.pricing.taxAmount
-                  )}
+                  {formatINR(detail.pricing.packagingFee + detail.pricing.deliveryFee)}
                 </span>
+              </div>
+              <div className="flex justify-between text-zinc-500">
+                <span>Platform fee</span>
+                <span className="font-mono tabular-nums">{formatINR(detail.pricing.platformFee)}</span>
+              </div>
+              {(detail.pricing.rainFee ?? 0) > 0 && (
+                <div className="flex justify-between text-sky-700 dark:text-sky-400">
+                  <span>Rain surge fee</span>
+                  <span className="font-mono tabular-nums">{formatINR(detail.pricing.rainFee || 0)}</span>
+                </div>
+              )}
+              {(detail.pricing.otherCharges ?? 0) > 0 && (
+                <div className="flex justify-between text-zinc-500">
+                  <span>{detail.pricing.otherChargesLabel || 'Other charges'}</span>
+                  <span className="font-mono tabular-nums">{formatINR(detail.pricing.otherCharges || 0)}</span>
+                </div>
+              )}
+              <div className="flex justify-between text-zinc-500">
+                <span>GST</span>
+                <span className="font-mono tabular-nums">{formatINR(detail.pricing.taxAmount)}</span>
               </div>
               {detail.pricing.discountAmount > 0 && (
                 <div className="flex justify-between text-emerald-700 dark:text-emerald-400">

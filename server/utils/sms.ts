@@ -20,16 +20,22 @@ export async function sendFast2SmsOtp(
     return { sent: false, error: 'Invalid 10-digit Indian mobile number.' };
   }
 
+  // Strictly validate numeric OTP code before interpolating into SMS message
+  if (!/^\d{4,8}$/.test(otpCode)) {
+    return { sent: false, error: 'Invalid OTP format.' };
+  }
+
   try {
     const res = await fetch('https://www.fast2sms.com/dev/bulkV2', {
       method: 'POST',
       headers: {
         authorization: apiKey,
         'Content-Type': 'application/json',
+        Accept: 'application/json',
       },
       body: JSON.stringify({
-        route: 'otp',
-        variables_values: otpCode,
+        route: 'q',
+        message: `Your Khao Ji login OTP is ${otpCode}. It is valid for 5 minutes. Do not share this code with anyone.`,
         numbers: phone,
       }),
     });

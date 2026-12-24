@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { Copy, LogOut, Trash2 } from 'lucide-react';
+import { Copy, Download, KeyRound, LogOut, Shield, Trash2 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { apiFetch, formatDateIST } from '../lib/api';
+import { apiFetch, formatDateIST, getAuthToken } from '../lib/api';
 import type { Address, User } from '../lib/types';
 import { ConfirmDialog } from '../components/UI';
+import { ImageUploadField } from '../components/ImageUploadField';
 
 interface LoyaltySummary {
   points: number;
@@ -22,9 +23,11 @@ interface SupportTicket {
 }
 
 export function ProfileAddressesPage({ tab }: { tab: 'profile' | 'addresses' }) {
-  const { user, refreshUser, logout, navigate, location, health, toast } = useApp();
+  const { user, refreshUser, setSession, logout, navigate, location, health, toast } = useApp();
   const [name, setName] = useState(user?.name || '');
   const [phone, setPhone] = useState(user?.phone || '');
+  const [avatarUrl, setAvatarUrl] = useState(user?.avatarUrl || '');
+  const [dateOfBirth, setDateOfBirth] = useState(user?.dateOfBirth || '');
   const [addresses, setAddresses] = useState<Address[]>([]);
   const [loyalty, setLoyalty] = useState<LoyaltySummary | null>(null);
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
@@ -33,7 +36,13 @@ export function ProfileAddressesPage({ tab }: { tab: 'profile' | 'addresses' }) 
   const [ticketDesc, setTicketDesc] = useState('');
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
 
-  // New Address Form
+  // Account Security
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [changingPassword, setChangingPassword] = useState(false);
+
+  // New / Edit Address Form
+  const [editingAddressId, setEditingAddressId] = useState<string | null>(null);
   const [label, setLabel] = useState<'Home' | 'Work' | 'Other'>('Home');
   const [recipientName, setRecipientName] = useState(user?.name || '');
   const [addrPhone, setAddrPhone] = useState(user?.phone || '');
@@ -47,6 +56,8 @@ export function ProfileAddressesPage({ tab }: { tab: 'profile' | 'addresses' }) 
     if (!user) return;
     setName(user.name);
     setPhone(user.phone || '');
+    setAvatarUrl(user.avatarUrl || '');
+    setDateOfBirth(user.dateOfBirth || '');
     setRecipientName(user.name);
     setAddrPhone(user.phone || '');
     apiFetch<{ addresses: Address[] }>('/api/addresses')
@@ -81,12 +92,27 @@ export function ProfileAddressesPage({ tab }: { tab: 'profile' | 'addresses' }) 
     try {
       await apiFetch<{ user: User }>('/api/auth/profile', {
         method: 'PATCH',
-        body: JSON.stringify({ name: name.trim(), phone: phone.trim() || undefined }),
+        body: JSON.stringify({
+          name: name.trim(),
+          phone: phone.trim() || undefined,
+          avatarUrl: avatarUrl.trim(),
+          dateOfBirth: dateOfBirth.trim(),
+        }),
       });
       await refreshUser();
       toast('Profile updated', 'success');
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Unable to save profile', 'error');
+    }
+  };
+
+  const handleDeactivateAccount = async () => {
+    try {
+      await apiFetch('/api/auth/deactivate', { method: 'POST' });
+      toast('Account deactivated', 'info');
+      logout();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not deactivate account', 'error');
     }
   };
 
@@ -109,33 +135,77 @@ export function ProfileAddressesPage({ tab }: { tab: 'profile' | 'addresses' }) 
   const handleAddAddress = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const res = await apiFetch<{ address: Address }>('/api/addresses', {
-        method: 'POST',
-        body: JSON.stringify({
-          label,
-          recipientName,
-          phone: addrPhone,
-          houseNumber,
-          apartment,
-          street,
-          landmark,
-          city: health?.serviceArea.city || 'Your Hometown',
-          state: health?.serviceArea.state || 'Rajasthan',
-          pincode,
-          lat: location.lat,
-          lng: location.lng,
-          isDefault: addresses.length === 0,
-        }),
-      });
-      setAddresses((prev) => [res.address, ...prev]);
+      if (editingAddressId) {
+        const res = await apiFetch<{ address: Address }>(`/api/addresses/${editingAddressId}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            label,
+            recipientName,
+            phone: addrPhone,
+            houseNumber,
+            apartment,
+            street,
+            landmark,
+            pincode,
+          }),
+        });
+        setAddresses((prev) => prev.map((a) => (a.id === editingAddressId ? res.address : a)));
+        setEditingAddressId(null);
+        toast('Address updated', 'success');
+      } else {
+        const res = await apiFetch<{ address: Address }>('/api/addresses', {
+          method: 'POST',
+          body: JSON.stringify({
+            label,
+            recipientName,
+            phone: addrPhone,
+            houseNumber,
+            apartment,
+            street,
+            landmark,
+            city: health?.serviceArea.city || 'Your Hometown',
+            state: health?.serviceArea.state || 'Rajasthan',
+            pincode,
+            lat: location.lat,
+            lng: location.lng,
+            isDefault: addresses.length === 0,
+          }),
+        });
+        setAddresses((prev) => [res.address, ...prev]);
+        toast('Address saved', 'success');
+      }
       setHouseNumber('');
       setApartment('');
       setStreet('');
       setLandmark('');
       setPincode('');
-      toast('Address saved', 'success');
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Unable to save address', 'error');
+    }
+  };
+
+  const handleEditAddress = (a: Address) => {
+    setEditingAddressId(a.id);
+    setLabel(a.label);
+    setRecipientName(a.recipientName);
+    setAddrPhone(a.phone);
+    setHouseNumber(a.houseNumber);
+    setApartment(a.apartment || '');
+    setStreet(a.street);
+    setLandmark(a.landmark || '');
+    setPincode(a.pincode);
+  };
+
+  const handleSetDefaultAddress = async (id: string) => {
+    try {
+      await apiFetch(`/api/addresses/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isDefault: true }),
+      });
+      setAddresses((prev) => prev.map((a) => ({ ...a, isDefault: a.id === id })));
+      toast('Default delivery address updated', 'success');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not update default address', 'error');
     }
   };
 
@@ -143,9 +213,61 @@ export function ProfileAddressesPage({ tab }: { tab: 'profile' | 'addresses' }) 
     try {
       await apiFetch(`/api/addresses/${id}`, { method: 'DELETE' });
       setAddresses((prev) => prev.filter((a) => a.id !== id));
+      if (editingAddressId === id) setEditingAddressId(null);
       toast('Address removed', 'info');
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Could not delete address', 'error');
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setChangingPassword(true);
+    try {
+      const res = await apiFetch<{ token: string; message: string }>('/api/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ currentPassword, newPassword }),
+      });
+      if (res.token && user) setSession(res.token, user);
+      setCurrentPassword('');
+      setNewPassword('');
+      toast(res.message, 'success');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not change password', 'error');
+    } finally {
+      setChangingPassword(false);
+    }
+  };
+
+  const handleLogoutAll = async () => {
+    try {
+      await apiFetch('/api/auth/logout-all', { method: 'POST' });
+      toast('Signed out from all devices', 'info');
+      logout();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not sign out all devices', 'error');
+    }
+  };
+
+  const handleDownloadData = async () => {
+    try {
+      const token = getAuthToken();
+      const res = await fetch('/api/auth/export', {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) throw new Error('Unable to export account data');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'khao-ji-account-data.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast('Account data downloaded (JSON)', 'success');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Unable to export data', 'error');
     }
   };
 
@@ -258,6 +380,22 @@ export function ProfileAddressesPage({ tab }: { tab: 'profile' | 'addresses' }) 
                   className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
                 />
               </div>
+              <div>
+                <label className="block text-xs text-zinc-500 mb-1">Date of birth (optional)</label>
+                <input
+                  type="date"
+                  value={dateOfBirth}
+                  onChange={(e) => setDateOfBirth(e.target.value)}
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+                />
+              </div>
+              <ImageUploadField
+                label="Profile photo"
+                folder="katora/profiles"
+                value={avatarUrl}
+                onChange={setAvatarUrl}
+                cloudinaryEnabled={Boolean(health?.integrations?.cloudinary)}
+              />
               <button
                 type="submit"
                 className="px-5 py-2 text-sm font-semibold text-white bg-[#D9480F] rounded-lg"
@@ -407,18 +545,81 @@ export function ProfileAddressesPage({ tab }: { tab: 'profile' | 'addresses' }) 
               )}
             </div>
 
-            <div className="p-6 rounded-xl border border-red-200 dark:border-red-900/50 space-y-3">
-              <p className="text-sm font-semibold text-red-700 dark:text-red-400">Delete account</p>
-              <p className="text-xs text-zinc-500">
-                Permanently remove your profile and saved addresses.
-              </p>
+            <form
+              onSubmit={handleChangePassword}
+              className="p-6 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-3"
+            >
+              <h2 className="font-display text-lg font-semibold flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-[#D9480F]" />
+                Security &amp; password
+              </h2>
+              <input
+                type="password"
+                required
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                placeholder="Current password"
+                className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+              />
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="New password (min 8 characters)"
+                className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+              />
+              <div className="flex flex-wrap gap-2 pt-1">
+                <button
+                  type="submit"
+                  disabled={changingPassword}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-[#D9480F] rounded-lg disabled:opacity-60"
+                >
+                  {changingPassword ? 'Updating...' : 'Change password'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLogoutAll}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800"
+                >
+                  <Shield className="w-3.5 h-3.5" />
+                  Sign out all devices
+                </button>
+              </div>
               <button
                 type="button"
-                onClick={() => setDeleteDialogOpen(true)}
-                className="px-4 py-2 text-xs font-medium text-red-700 border border-red-300 dark:border-red-800 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/30"
+                onClick={handleDownloadData}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#D9480F] hover:underline pt-1"
               >
-                Delete my account
+                <Download className="w-3.5 h-3.5" />
+                Download my personal data (JSON)
               </button>
+            </form>
+
+            <div className="p-6 rounded-xl border border-red-200 dark:border-red-900/50 space-y-3">
+              <p className="text-sm font-semibold text-red-700 dark:text-red-400">Deactivate or delete account</p>
+              <p className="text-xs text-zinc-500">
+                Temporarily deactivate your account or permanently remove your profile and saved addresses.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {user.role !== 'SUPER_ADMIN' && (
+                  <button
+                    type="button"
+                    onClick={handleDeactivateAccount}
+                    className="px-4 py-2 text-xs font-medium text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800 rounded-lg hover:bg-amber-50 dark:hover:bg-amber-950/30"
+                  >
+                    Deactivate temporarily
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setDeleteDialogOpen(true)}
+                  className="px-4 py-2 text-xs font-medium text-red-700 border border-red-300 dark:border-red-800 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/30"
+                >
+                  Delete my account
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -436,8 +637,13 @@ export function ProfileAddressesPage({ tab }: { tab: 'profile' | 'addresses' }) 
                   className="p-4 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 flex items-start justify-between gap-3"
                 >
                   <div>
-                    <p className="text-sm font-semibold">
+                    <p className="text-sm font-semibold flex items-center gap-2">
                       {a.label} · {a.recipientName}
+                      {a.isDefault && (
+                        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300">
+                          Default
+                        </span>
+                      )}
                     </p>
                     <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-1">
                       {a.houseNumber}
@@ -446,6 +652,24 @@ export function ProfileAddressesPage({ tab }: { tab: 'profile' | 'addresses' }) 
                     <p className="text-xs text-zinc-500 mt-0.5">
                       {a.city}, {a.state} — {a.pincode} · {a.phone}
                     </p>
+                    <div className="flex items-center gap-3 mt-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => handleEditAddress(a)}
+                        className="font-medium text-[#D9480F] hover:underline"
+                      >
+                        Edit
+                      </button>
+                      {!a.isDefault && (
+                        <button
+                          type="button"
+                          onClick={() => handleSetDefaultAddress(a.id)}
+                          className="text-zinc-500 hover:underline"
+                        >
+                          Set as default
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <button
                     type="button"
@@ -464,7 +688,27 @@ export function ProfileAddressesPage({ tab }: { tab: 'profile' | 'addresses' }) 
             onSubmit={handleAddAddress}
             className="md:col-span-6 p-6 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-3"
           >
-            <h2 className="font-display text-lg font-semibold">Add new address</h2>
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-lg font-semibold">
+                {editingAddressId ? 'Edit address' : 'Add new address'}
+              </h2>
+              {editingAddressId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingAddressId(null);
+                    setHouseNumber('');
+                    setApartment('');
+                    setStreet('');
+                    setLandmark('');
+                    setPincode('');
+                  }}
+                  className="text-xs text-zinc-500 hover:underline"
+                >
+                  Cancel edit
+                </button>
+              )}
+            </div>
             <div className="flex gap-2">
               {(['Home', 'Work', 'Other'] as const).map((l) => (
                 <button
@@ -542,7 +786,7 @@ export function ProfileAddressesPage({ tab }: { tab: 'profile' | 'addresses' }) 
               type="submit"
               className="w-full py-2.5 text-sm font-semibold text-white bg-[#D9480F] rounded-lg"
             >
-              Save address
+              {editingAddressId ? 'Update address' : 'Save address'}
             </button>
           </form>
         </div>

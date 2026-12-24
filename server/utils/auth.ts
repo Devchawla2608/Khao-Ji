@@ -10,6 +10,7 @@ export interface TokenPayload {
   name: string;
   email?: string;
   phone?: string;
+  tokenVersion?: number;
 }
 
 export function hashPassword(password: string): string {
@@ -66,11 +67,32 @@ export function calculateHaversineKm(lat1: number, lng1: number, lat2: number, l
   return Math.round(R * c * 10) / 10;
 }
 
+export interface FeeConfig {
+  defaultCommissionPercent: number;
+  platformFeeFixed: number;
+  platformFeePercent: number;
+  gstPercent: number;
+  baseDeliveryFee: number;
+  perKmDeliveryFee: number;
+  codEnabled?: boolean;
+  codMaxOrderAmount?: number;
+  freeDeliveryThreshold: number;
+  rainModeEnabled: boolean;
+  rainFee: number;
+  otherChargesEnabled: boolean;
+  otherChargesLabel: string;
+  otherChargesAmount: number;
+  deliveryPartnerPayoutMin: number;
+}
+
 export interface BillCalculation {
   subtotal: number;
   packagingFee: number;
   deliveryFee: number;
   platformFee: number;
+  rainFee: number;
+  otherCharges: number;
+  otherChargesLabel: string;
   taxAmount: number;
   discountAmount: number;
   grandTotal: number;
@@ -82,6 +104,7 @@ export function calculateBill(params: {
   baseDeliveryFee: number;
   distanceKm: number;
   fulfillmentType: 'DELIVERY' | 'TAKEAWAY';
+  feeConfig?: Partial<FeeConfig>;
   coupon?: {
     discountType: 'PERCENTAGE' | 'FIXED' | 'FREE_DELIVERY';
     discountValue: number;
@@ -89,20 +112,36 @@ export function calculateBill(params: {
     maxDiscountAmount: number;
   } | null;
 }): BillCalculation {
+  const cfg = params.feeConfig;
+  const freeThreshold = cfg?.freeDeliveryThreshold ?? APP_CONFIG.fees.freeDeliveryThreshold;
+  const perKmFee = cfg?.perKmDeliveryFee ?? APP_CONFIG.fees.perKmDeliveryFee;
+  const platformFeeFixed = cfg?.platformFeeFixed ?? APP_CONFIG.fees.platformFee;
+  const platformFeePercent = cfg?.platformFeePercent ?? 0;
+  const gstRate = typeof cfg?.gstPercent === 'number' ? cfg.gstPercent / 100 : APP_CONFIG.fees.gstRate;
+
   const subtotal = Math.max(0, Math.round(params.subtotal));
   const packagingFee = subtotal > 0 ? Math.round(params.packagingFee) : 0;
   let deliveryFee = 0;
 
   if (subtotal > 0 && params.fulfillmentType === 'DELIVERY') {
-    if (subtotal >= APP_CONFIG.fees.freeDeliveryThreshold) {
+    if (freeThreshold > 0 && subtotal >= freeThreshold) {
       deliveryFee = 0;
     } else {
-      const distanceExtra = Math.max(0, params.distanceKm - 2) * APP_CONFIG.fees.perKmDeliveryFee;
-      deliveryFee = Math.round(params.baseDeliveryFee + distanceExtra);
+      const distanceExtra = Math.max(0, params.distanceKm - 2) * perKmFee;
+      const baseFee = typeof cfg?.baseDeliveryFee === 'number' ? cfg.baseDeliveryFee : params.baseDeliveryFee;
+      deliveryFee = Math.round(baseFee + distanceExtra);
     }
   }
 
-  const platformFee = subtotal > 0 ? APP_CONFIG.fees.platformFee : 0;
+  const platformFee =
+    subtotal > 0 ? Math.round(platformFeeFixed + (subtotal * platformFeePercent) / 100) : 0;
+  const rainFee =
+    subtotal > 0 && params.fulfillmentType === 'DELIVERY' && cfg?.rainModeEnabled
+      ? Math.max(0, Math.round(cfg.rainFee || 0))
+      : 0;
+  const otherCharges =
+    subtotal > 0 && cfg?.otherChargesEnabled ? Math.max(0, Math.round(cfg.otherChargesAmount || 0)) : 0;
+  const otherChargesLabel = otherCharges > 0 ? cfg?.otherChargesLabel || 'Other charges' : '';
 
   let discountAmount = 0;
   if (params.coupon && subtotal >= params.coupon.minOrderAmount) {
@@ -118,17 +157,27 @@ export function calculateBill(params: {
     }
   }
 
-  const taxableAmount = Math.max(0, subtotal - (params.coupon?.discountType === 'FREE_DELIVERY' ? 0 : discountAmount));
-  const taxAmount = Math.round(taxableAmount * APP_CONFIG.fees.gstRate);
-  const grandTotal = Math.max(0, subtotal + packagingFee + deliveryFee + platformFee + taxAmount - discountAmount);
+  const taxableAmount = Math.max(
+    0,
+    subtotal - (params.coupon?.discountType === 'FREE_DELIVERY' ? 0 : discountAmount)
+  );
+  const taxAmount = Math.round(taxableAmount * gstRate);
+  const grandTotal = Math.max(
+    0,
+    subtotal + packagingFee + deliveryFee + platformFee + rainFee + otherCharges + taxAmount - discountAmount
+  );
 
   return {
     subtotal,
     packagingFee,
     deliveryFee,
     platformFee,
+    rainFee,
+    otherCharges,
+    otherChargesLabel,
     taxAmount,
     discountAmount,
     grandTotal,
   };
 }
+

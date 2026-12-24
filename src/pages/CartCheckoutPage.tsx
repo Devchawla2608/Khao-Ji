@@ -1,10 +1,44 @@
 import React, { useEffect, useState } from 'react';
-import { LocateFixed, Minus, Plus, Tag, X } from 'lucide-react';
+import {
+  ArrowLeft,
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  LocateFixed,
+  Lock,
+  Minus,
+  Plus,
+  ShieldCheck,
+  Tag,
+  X,
+} from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { apiFetch, formatINR } from '../lib/api';
 import type { Address, Coupon, Order } from '../lib/types';
 import { DietMark } from '../components/UI';
 import { PlaceAutocompleteInput } from '../components/GoogleMapView';
+import { buildUpiUri, UpiQrPreview } from '../components/UpiPaymentCard';
+
+interface UpiIntentResponse {
+  paymentRef: string;
+  payableAmount: number;
+  loyaltyDiscount: number;
+  bill: {
+    subtotal: number;
+    packagingFee: number;
+    deliveryFee: number;
+    platformFee: number;
+    rainFee?: number;
+    otherCharges?: number;
+    otherChargesLabel?: string;
+    taxAmount: number;
+    discountAmount: number;
+    grandTotal: number;
+  };
+  merchantId: string;
+  merchantName: string;
+  restaurantName: string;
+}
 
 export function CartCheckoutPage() {
   const {
@@ -23,6 +57,7 @@ export function CartCheckoutPage() {
     toast,
   } = useApp();
 
+  const [step, setStep] = useState<'details' | 'payment'>('details');
   const [fulfillment, setFulfillment] = useState<'DELIVERY' | 'TAKEAWAY'>('DELIVERY');
   const [couponInput, setCouponInput] = useState('');
   const [availableCoupons, setAvailableCoupons] = useState<Coupon[]>([]);
@@ -31,9 +66,20 @@ export function CartCheckoutPage() {
   const [contactless, setContactless] = useState(false);
   const [useLoyaltyPoints, setUseLoyaltyPoints] = useState(false);
   const [scheduledFor, setScheduledFor] = useState('');
-  const [paymentMethod, setPaymentMethod] = useState<'DIRECT_UPI' | 'COD'>('COD');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+
+  // Admin-configurable Cash on Delivery toggle (defaults to false / hidden)
+  const [codConfig, setCodConfig] = useState<{ codEnabled: boolean; codMaxOrderAmount: number }>({
+    codEnabled: false,
+    codMaxOrderAmount: 1500,
+  });
+  const [paymentMethod, setPaymentMethod] = useState<'DIRECT_UPI' | 'COD'>('DIRECT_UPI');
+
+  // Step 2 (payment-first Direct UPI — NO order exists in DB until UTR is submitted)
+  const [intent, setIntent] = useState<UpiIntentResponse | null>(null);
+  const [utr, setUtr] = useState('');
+  const [paidConfirmed, setPaidConfirmed] = useState(false);
 
   // Manual address form for checkout
   const [addrName, setAddrName] = useState(user?.name || '');
@@ -50,6 +96,16 @@ export function CartCheckoutPage() {
   useEffect(() => {
     apiFetch<{ coupons: Coupon[] }>('/api/coupons')
       .then((d) => setAvailableCoupons(d.coupons))
+      .catch(() => {});
+    apiFetch<{ fees?: { codEnabled?: boolean; codMaxOrderAmount?: number } }>('/api/config/fees')
+      .then((d) => {
+        if (d.fees) {
+          setCodConfig({
+            codEnabled: Boolean(d.fees.codEnabled),
+            codMaxOrderAmount: Number(d.fees.codMaxOrderAmount ?? 1500),
+          });
+        }
+      })
       .catch(() => {});
   }, []);
 
@@ -74,26 +130,12 @@ export function CartCheckoutPage() {
   const appliedLoyaltyDiscount = useLoyaltyPoints ? maxLoyaltyDiscount : 0;
   const estimatedPayable = Math.max(0, cart.bill.grandTotal - appliedLoyaltyDiscount);
 
-  const handlePlaceOrder = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError('');
-
-    if (!user) {
-      toast('Please sign in to place your order.', 'info');
-      navigate('/login');
-      return;
-    }
-
-    if (paymentMethod === 'DIRECT_UPI' && !directUpiReady) {
-      setError('Add MERCHANT_UPI_ID and MERCHANT_UPI_NAME in Settings → Secrets to accept Direct UPI payments, or select Cash on Delivery.');
-      return;
-    }
-
-    let addressPayload: any = undefined;
-    if (fulfillment === 'DELIVERY') {
-      const saved = savedAddresses.find((a) => a.id === selectedAddressId);
-      if (saved) {
-        addressPayload = {
+  const buildAddressPayload = () => {
+    if (fulfillment !== 'DELIVERY') return { payload: undefined, error: '' };
+    const saved = savedAddresses.find((a) => a.id === selectedAddressId);
+    if (saved) {
+      return {
+        payload: {
           label: saved.label,
           recipientName: saved.recipientName,
           phone: saved.phone,
@@ -102,23 +144,129 @@ export function CartCheckoutPage() {
           deliveryInstructions: addrInstructions || saved.deliveryInstructions,
           lat: saved.location.coordinates[1],
           lng: saved.location.coordinates[0],
-        };
-      } else {
-        if (!addrName.trim() || !/^[6-9]\d{9}$/.test(addrPhone.trim()) || !addrHouse.trim() || !addrStreet.trim()) {
-          setError('Enter recipient name, valid 10-digit Indian mobile number, house number, and street.');
-          return;
-        }
-        addressPayload = {
-          label: 'Home',
-          recipientName: addrName.trim(),
-          phone: addrPhone.trim(),
-          fullAddress: `${addrHouse.trim()}, ${addrStreet.trim()}, ${location.label}`,
-          landmark: addrLandmark.trim(),
-          deliveryInstructions: addrInstructions.trim(),
-          lat: location.lat,
-          lng: location.lng,
-        };
+        },
+        error: '',
+      };
+    }
+    if (
+      !addrName.trim() ||
+      !/^[6-9]\d{9}$/.test(addrPhone.trim()) ||
+      !addrHouse.trim() ||
+      !addrStreet.trim()
+    ) {
+      return {
+        payload: undefined,
+        error: 'Enter recipient name, valid 10-digit Indian mobile number, house number, and street.',
+      };
+    }
+    return {
+      payload: {
+        label: 'Home',
+        recipientName: addrName.trim(),
+        phone: addrPhone.trim(),
+        fullAddress: `${addrHouse.trim()}, ${addrStreet.trim()}, ${location.label}`,
+        landmark: addrLandmark.trim(),
+        deliveryInstructions: addrInstructions.trim(),
+        lat: location.lat,
+        lng: location.lng,
+      },
+      error: '',
+    };
+  };
+
+  // Step 1: Validate everything server-side and open the UPI payment screen (NO order created yet!)
+  const handleProceedToPay = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+
+    if (!user) {
+      toast('Please sign in to proceed to payment.', 'info');
+      navigate('/login');
+      return;
+    }
+
+    const codEligible = codConfig.codEnabled && estimatedPayable <= codConfig.codMaxOrderAmount;
+    if (paymentMethod === 'COD' && codEligible) {
+      const { payload: addressPayload, error: addrErr } = buildAddressPayload();
+      if (addrErr) {
+        setError(addrErr);
+        return;
       }
+      setSubmitting(true);
+      try {
+        const res = await apiFetch<{ order: Order }>('/api/orders/checkout', {
+          method: 'POST',
+          body: JSON.stringify({
+            fulfillmentType: fulfillment,
+            paymentMethod: 'COD',
+            contactlessDelivery: contactless,
+            useLoyaltyPoints: useLoyaltyPoints && maxLoyaltyDiscount > 0,
+            scheduledFor: scheduledFor || undefined,
+            address: addressPayload,
+          }),
+        });
+        await Promise.all([refreshCart(), useLoyaltyPoints ? refreshUser() : Promise.resolve()]);
+        toast(`Order ${res.order.orderNumber} placed (Cash on Delivery)`, 'success');
+        navigate(`/orders/${res.order.id}`);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to place COD order.');
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    if (!directUpiReady) {
+      setError(
+        'Direct UPI is not configured yet. Add MERCHANT_UPI_ID and MERCHANT_UPI_NAME in Settings → Secrets to accept payments.'
+      );
+      return;
+    }
+
+    const { payload: addressPayload, error: addrErr } = buildAddressPayload();
+    if (addrErr) {
+      setError(addrErr);
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await apiFetch<UpiIntentResponse>('/api/payments/upi-intent', {
+        method: 'POST',
+        body: JSON.stringify({
+          fulfillmentType: fulfillment,
+          useLoyaltyPoints: useLoyaltyPoints && maxLoyaltyDiscount > 0,
+          address: addressPayload,
+        }),
+      });
+      setIntent(res);
+      setUtr('');
+      setPaidConfirmed(false);
+      setStep('payment');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to start UPI payment.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // Step 2: Create the order ONLY after customer completes UPI payment & provides valid 12-digit UTR
+  const handleConfirmPaidOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    if (!intent) return;
+
+    const cleanedUtr = utr.trim();
+    if (!/^\d{12}$/.test(cleanedUtr)) {
+      setError('Enter the exact 12-digit numeric UTR / reference number from your UPI app.');
+      return;
+    }
+
+    const { payload: addressPayload, error: addrErr } = buildAddressPayload();
+    if (addrErr) {
+      setError(addrErr);
+      return;
     }
 
     setSubmitting(true);
@@ -127,7 +275,9 @@ export function CartCheckoutPage() {
         method: 'POST',
         body: JSON.stringify({
           fulfillmentType: fulfillment,
-          paymentMethod,
+          paymentMethod: 'DIRECT_UPI',
+          utr: cleanedUtr,
+          paymentRef: intent.paymentRef,
           contactlessDelivery: contactless,
           useLoyaltyPoints: useLoyaltyPoints && maxLoyaltyDiscount > 0,
           scheduledFor: scheduledFor || undefined,
@@ -135,10 +285,10 @@ export function CartCheckoutPage() {
         }),
       });
       await Promise.all([refreshCart(), useLoyaltyPoints ? refreshUser() : Promise.resolve()]);
-      toast(`Order ${res.order.orderNumber} placed!`, 'success');
+      toast(`Payment submitted! Order ${res.order.orderNumber} received.`, 'success');
       navigate(`/orders/${res.order.id}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to place order.');
+      setError(err instanceof Error ? err.message : 'Unable to place order after payment.');
     } finally {
       setSubmitting(false);
     }
@@ -162,9 +312,186 @@ export function CartCheckoutPage() {
     );
   }
 
+  // =========================================================================
+  // STEP 2: DEDICATED PAYMENT-FIRST UPI SCREEN
+  // =========================================================================
+  if (step === 'payment' && intent) {
+    const upiUri = buildUpiUri({
+      merchantId: intent.merchantId,
+      merchantName: intent.merchantName,
+      amount: intent.payableAmount,
+      note: intent.paymentRef,
+    });
+    const utrValid = /^\d{12}$/.test(utr.trim());
+
+    return (
+      <div className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
+        <button
+          type="button"
+          onClick={() => {
+            setError('');
+            setStep('details');
+          }}
+          className="inline-flex items-center gap-1.5 text-sm text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white"
+        >
+          <ArrowLeft className="w-4 h-4" /> Back to order details
+        </button>
+
+        {/* Step Indicator */}
+        <div className="flex items-center gap-3 text-xs font-medium">
+          <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400">
+            <CheckCircle2 className="w-4 h-4" /> 1. Details Confirmed
+          </span>
+          <span className="text-zinc-300 dark:text-zinc-700">—</span>
+          <span className="inline-flex items-center gap-1.5 text-[#D9480F] font-semibold">
+            <Lock className="w-3.5 h-3.5" /> 2. Pay via UPI
+          </span>
+          <span className="text-zinc-300 dark:text-zinc-700">—</span>
+          <span className="text-zinc-400">3. Order Confirmed</span>
+        </div>
+
+        <form
+          onSubmit={handleConfirmPaidOrder}
+          className="p-6 sm:p-8 rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-6 shadow-sm"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-zinc-100 dark:border-zinc-800">
+            <div>
+              <h1 className="font-display text-2xl font-bold">Complete UPI Payment</h1>
+              <p className="text-xs text-zinc-500 mt-0.5">
+                {intent.restaurantName} · Payment Ref:{' '}
+                <span className="font-mono font-semibold text-zinc-800 dark:text-zinc-200">
+                  {intent.paymentRef}
+                </span>
+              </p>
+            </div>
+            <div className="sm:text-right">
+              <p className="text-xs text-zinc-500">Exact payable amount</p>
+              <p className="font-mono text-2xl font-bold text-zinc-900 dark:text-white tabular-nums">
+                {formatINR(intent.payableAmount)}
+              </p>
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+            <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-amber-700 dark:text-amber-400" />
+            <span>
+              Your order is <strong>not placed yet</strong>. Scan the QR code or pay via any UPI app (GPay, PhonePe, Paytm, BHIM), then enter your 12-digit UTR number below to confirm and place your order.
+            </span>
+          </div>
+
+          <div className="flex flex-col sm:flex-row gap-6 items-center sm:items-start">
+            <UpiQrPreview
+              merchantId={intent.merchantId}
+              merchantName={intent.merchantName}
+              amount={intent.payableAmount}
+              note={intent.paymentRef}
+              size={196}
+            />
+
+            <div className="flex-1 w-full space-y-4 min-w-0">
+              <div className="space-y-1">
+                <p className="text-xs text-zinc-500">Pay to Merchant UPI ID</p>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-sm font-semibold text-zinc-900 dark:text-white truncate">
+                    {intent.merchantId}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(intent.merchantId);
+                      } catch {
+                        // ignore
+                      }
+                      toast('UPI ID copied', 'success');
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 shrink-0"
+                  >
+                    <Copy className="w-3 h-3" /> Copy
+                  </button>
+                </div>
+                <p className="text-xs text-zinc-500">Payee: {intent.merchantName}</p>
+              </div>
+
+              <a
+                href={upiUri}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#D9480F] border border-[#D9480F] rounded-lg hover:bg-[#D9480F]/5 transition-colors"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                Open in UPI app
+              </a>
+
+              <div className="space-y-2 pt-3 border-t border-zinc-100 dark:border-zinc-800">
+                <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                  Enter 12-digit UTR / Transaction Reference Number *
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={12}
+                  required
+                  value={utr}
+                  onChange={(e) => setUtr(e.target.value.replace(/\D/g, ''))}
+                  placeholder="e.g. 432198765432"
+                  className="w-full px-3.5 py-2.5 text-sm font-mono tracking-wider rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 focus:outline-none focus:ring-2 focus:ring-[#D9480F]/40"
+                />
+                <p className="text-[11px] text-zinc-500">
+                  Find the 12-digit UTR / UPI Ref ID in your payment app receipt after transferring {formatINR(intent.payableAmount)}.
+                </p>
+              </div>
+
+              <label className="flex items-start gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={paidConfirmed}
+                  onChange={(e) => setPaidConfirmed(e.target.checked)}
+                  className="mt-0.5 accent-[#D9480F]"
+                />
+                <span>
+                  I have paid <strong>{formatINR(intent.payableAmount)}</strong> via UPI and verified the 12-digit UTR above.
+                </span>
+              </label>
+            </div>
+          </div>
+
+          {error && (
+            <p className="text-xs text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
+              {error}
+            </p>
+          )}
+
+          <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-zinc-100 dark:border-zinc-800">
+            <button
+              type="button"
+              onClick={() => {
+                setError('');
+                setStep('details');
+              }}
+              className="px-4 py-2.5 text-sm font-medium text-zinc-600 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-800"
+            >
+              Cancel / Edit Cart
+            </button>
+            <button
+              type="submit"
+              disabled={submitting || !utrValid || !paidConfirmed}
+              className="px-6 py-3 text-sm font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] disabled:bg-zinc-300 dark:disabled:bg-zinc-700 disabled:cursor-not-allowed rounded-lg transition-colors"
+            >
+              {submitting
+                ? 'Confirming & Placing Order...'
+                : `Confirm Payment & Place Order · ${formatINR(intent.payableAmount)}`}
+            </button>
+          </div>
+        </form>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // STEP 1: ORDER DETAILS, ADDRESS, COUPON & BILL BREAKDOWN
+  // =========================================================================
   return (
     <form
-      onSubmit={handlePlaceOrder}
+      onSubmit={handleProceedToPay}
       className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-8 grid grid-cols-1 lg:grid-cols-12 gap-8"
     >
       {/* Left: Fulfillment, Address, Payment */}
@@ -179,7 +506,8 @@ export function CartCheckoutPage() {
               className="font-medium text-zinc-900 dark:text-zinc-100 underline"
             >
               {cart.restaurant?.name}
-            </button>
+            </button>{' '}
+            · No minimum order limit
           </p>
         </div>
 
@@ -345,50 +673,72 @@ export function CartCheckoutPage() {
           </div>
         )}
 
-        {/* Payment Method */}
+        {/* Payment Method (Direct UPI default; COD only visible if enabled by Super Admin) */}
         <div className="p-5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-3">
-          <p className="text-sm font-semibold">Payment method</p>
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-sm font-semibold">Payment method</p>
+            <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+              {codConfig.codEnabled ? 'UPI or COD' : 'Prepaid UPI only'}
+            </span>
+          </div>
 
-          {[
-            {
-              id: 'DIRECT_UPI' as const,
-              title: 'UPI — Scan QR or Pay via UPI ID',
-              desc: directUpiReady
-                ? `Zero-fee direct transfer to ${health?.upi.merchantId}. After placing your order, scan the QR code and enter your 12-digit UTR for manual verification.`
-                : 'Add MERCHANT_UPI_ID and MERCHANT_UPI_NAME in Settings → Secrets to enable direct QR payments.',
-              enabled: directUpiReady,
-            },
-            {
-              id: 'COD' as const,
-              title: 'Cash on Delivery',
-              desc: 'Pay cash or scan the rider’s UPI QR directly upon delivery.',
-              enabled: true,
-            },
-          ].map((m) => (
-            <label
-              key={m.id}
-              className={`flex items-start gap-3 p-3.5 rounded-lg border transition-colors ${
-                m.enabled ? 'cursor-pointer' : 'opacity-65 cursor-not-allowed'
-              } ${
-                paymentMethod === m.id
+          <label
+            className={`flex items-start gap-3 p-3.5 rounded-lg border cursor-pointer ${
+              paymentMethod === 'DIRECT_UPI'
+                ? directUpiReady
                   ? 'border-[#D9480F] bg-[#D9480F]/5'
-                  : 'border-zinc-200 dark:border-zinc-700'
+                  : 'border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/20'
+                : 'border-zinc-200 dark:border-zinc-700'
+            }`}
+          >
+            <input
+              type="radio"
+              name="payMethod"
+              checked={paymentMethod === 'DIRECT_UPI'}
+              onChange={() => setPaymentMethod('DIRECT_UPI')}
+              className="mt-1 accent-[#D9480F]"
+            />
+            <div>
+              <p className="text-sm font-medium flex items-center gap-1.5">
+                <Lock className="w-3.5 h-3.5 text-[#D9480F]" />
+                UPI — Scan QR or Pay via UPI ID
+              </p>
+              <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5">
+                {directUpiReady
+                  ? `Pay securely to ${health?.upi.merchantId} on the next step. Your order is placed only after you pay and submit your 12-digit UTR.`
+                  : 'Merchant UPI ID is not configured yet. Add MERCHANT_UPI_ID and MERCHANT_UPI_NAME in Settings → Secrets to enable checkout.'}
+              </p>
+            </div>
+          </label>
+
+          {codConfig.codEnabled && (
+            <label
+              className={`flex items-start gap-3 p-3.5 rounded-lg border ${
+                estimatedPayable > codConfig.codMaxOrderAmount
+                  ? 'opacity-60 border-zinc-200 dark:border-zinc-800 cursor-not-allowed'
+                  : paymentMethod === 'COD'
+                  ? 'border-[#D9480F] bg-[#D9480F]/5 cursor-pointer'
+                  : 'border-zinc-200 dark:border-zinc-700 cursor-pointer'
               }`}
             >
               <input
                 type="radio"
-                name="paymentMethod"
-                disabled={!m.enabled}
-                checked={paymentMethod === m.id}
-                onChange={() => setPaymentMethod(m.id)}
+                name="payMethod"
+                disabled={estimatedPayable > codConfig.codMaxOrderAmount}
+                checked={paymentMethod === 'COD'}
+                onChange={() => setPaymentMethod('COD')}
                 className="mt-1 accent-[#D9480F]"
               />
               <div>
-                <p className="text-sm font-medium">{m.title}</p>
-                <p className="text-xs text-zinc-500 mt-0.5">{m.desc}</p>
+                <p className="text-sm font-medium">Cash on Delivery (COD)</p>
+                <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5">
+                  {estimatedPayable > codConfig.codMaxOrderAmount
+                    ? `Available on orders up to ${formatINR(codConfig.codMaxOrderAmount)}.`
+                    : `Pay ${formatINR(estimatedPayable)} in cash when your order arrives.`}
+                </p>
               </div>
             </label>
-          ))}
+          )}
         </div>
       </div>
 
@@ -537,8 +887,22 @@ export function CartCheckoutPage() {
               <span className="text-zinc-600 dark:text-zinc-400">Platform fee</span>
               <span className="font-mono tabular-nums">{formatINR(cart.bill.platformFee)}</span>
             </div>
+            {(cart.bill.rainFee ?? 0) > 0 && (
+              <div className="flex justify-between text-sky-700 dark:text-sky-400">
+                <span>Rain surge fee</span>
+                <span className="font-mono tabular-nums">{formatINR(cart.bill.rainFee || 0)}</span>
+              </div>
+            )}
+            {(cart.bill.otherCharges ?? 0) > 0 && (
+              <div className="flex justify-between">
+                <span className="text-zinc-600 dark:text-zinc-400">
+                  {cart.bill.otherChargesLabel || 'Other charges'}
+                </span>
+                <span className="font-mono tabular-nums">{formatINR(cart.bill.otherCharges || 0)}</span>
+              </div>
+            )}
             <div className="flex justify-between">
-              <span className="text-zinc-600 dark:text-zinc-400">GST (5%)</span>
+              <span className="text-zinc-600 dark:text-zinc-400">GST</span>
               <span className="font-mono tabular-nums">{formatINR(cart.bill.taxAmount)}</span>
             </div>
             {cart.bill.discountAmount > 0 && (
@@ -564,28 +928,34 @@ export function CartCheckoutPage() {
               Selected location is outside this kitchen’s {cart.restaurant?.deliveryRadiusKm} km delivery zone. Switch to Takeaway or update address.
             </p>
           )}
-          {cart.minOrderShortfall > 0 && (
-            <p className="text-xs text-amber-700 dark:text-amber-400">
-              Add {formatINR(cart.minOrderShortfall)} more to meet the minimum order amount.
-            </p>
-          )}
           {error && <p className="text-xs text-red-700 dark:text-red-400">{error}</p>}
 
           <button
             type="submit"
             disabled={
               submitting ||
-              cart.minOrderShortfall > 0 ||
-              (fulfillment === 'DELIVERY' && !cart.serviceable)
+              (fulfillment === 'DELIVERY' && !cart.serviceable) ||
+              (Boolean(user) && paymentMethod === 'DIRECT_UPI' && !directUpiReady)
             }
             className="w-full py-3 px-4 text-sm font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] disabled:bg-zinc-300 dark:disabled:bg-zinc-700 disabled:cursor-not-allowed rounded-lg transition-colors"
           >
             {submitting
-              ? 'Placing order...'
-              : user
-              ? `Place order · ${formatINR(estimatedPayable)}`
-              : 'Sign in to place order'}
+              ? paymentMethod === 'COD'
+                ? 'Placing order...'
+                : 'Preparing payment...'
+              : !user
+              ? 'Sign in to proceed'
+              : paymentMethod === 'COD'
+              ? `Place COD Order · ${formatINR(estimatedPayable)}`
+              : !directUpiReady
+              ? 'UPI setup required in Secrets'
+              : `Proceed to Pay · ${formatINR(estimatedPayable)}`}
           </button>
+          <p className="text-[11px] text-center text-zinc-500">
+            {paymentMethod === 'COD'
+              ? 'Please keep exact change ready at delivery handover.'
+              : 'No order is created until you pay via UPI and submit your 12-digit UTR.'}
+          </p>
         </div>
       </div>
     </form>

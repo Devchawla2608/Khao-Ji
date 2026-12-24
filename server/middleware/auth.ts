@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
 import { type TokenPayload, type UserRole, verifyToken } from '../utils/auth.ts';
+import { Store } from '../db/store.ts';
 
 export interface AuthedRequest extends Request {
   user?: TokenPayload;
@@ -23,7 +24,7 @@ export function attachOptionalAuth(req: AuthedRequest, _res: Response, next: Nex
   next();
 }
 
-export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+export async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   const token = extractBearerToken(req);
   if (!token) {
     res.status(401).json({ error: 'Authentication required. Please sign in.' });
@@ -34,8 +35,29 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
     res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
     return;
   }
-  req.user = payload;
-  next();
+  try {
+    const user = await Store.findUserById(payload.userId);
+    if (user) {
+      if (user.isSuspended) {
+        res.status(403).json({
+          error: user.banReason
+            ? `Your account has been suspended: ${user.banReason}`
+            : 'Your account has been suspended. Please contact support.',
+        });
+        return;
+      }
+      const dbTv = Number(user.tokenVersion || 0);
+      const jwtTv = Number(payload.tokenVersion || 0);
+      if (jwtTv < dbTv) {
+        res.status(401).json({ error: 'Session was signed out from another device. Please sign in again.' });
+        return;
+      }
+    }
+    req.user = payload;
+    next();
+  } catch (err) {
+    next(err);
+  }
 }
 
 export function requireRole(roles: UserRole[]) {
