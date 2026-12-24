@@ -236,6 +236,7 @@ function normalizeMongoRestaurant(doc: any): DemoRestaurant {
     isDemo: Boolean(doc.isDemo),
     offerBanner: doc.offerBanner || '',
     operatingHours: doc.isBanned ? 'Suspended' : doc.isOpen ? 'Open now' : 'Closed',
+    ownerUserId: doc.ownerUserId ? String(doc.ownerUserId) : undefined,
   };
 }
 
@@ -555,7 +556,7 @@ export const Store = {
       const now = new Date();
       const docs = await Models.Coupon.find({ isActive: true, validUntil: { $gte: now } }).lean();
       if (docs.length > 0) {
-        return docs.map((c: any) => ({
+        const mapped: DemoCoupon[] = docs.map((c: any) => ({
           id: String(c._id),
           code: c.code,
           title: c.title,
@@ -565,10 +566,18 @@ export const Store = {
           minOrderAmount: c.minOrderAmount || 0,
           maxDiscountAmount: c.maxDiscountAmount || 0,
           firstOrderOnly: Boolean(c.firstOrderOnly),
+          adminOnly: Boolean(c.adminOnly),
+          waiveAllFees: Boolean(c.waiveAllFees),
           restaurantId: c.restaurantId ? String(c.restaurantId) : undefined,
           validUntil: new Date(c.validUntil).toISOString(),
           isActive: Boolean(c.isActive),
         }));
+        const hasAdminCoupon = mapped.some((c: DemoCoupon) => c.code === 'ADMIN100');
+        const builtInAdmin = DEMO_COUPONS.find((c) => c.code === 'ADMIN100');
+        if (!hasAdminCoupon && builtInAdmin) {
+          mapped.push(builtInAdmin);
+        }
+        return mapped;
       }
     }
     return DEMO_COUPONS.filter((c) => c.isActive);
@@ -601,6 +610,8 @@ export const Store = {
             minOrderAmount: doc.minOrderAmount || 0,
             maxDiscountAmount: doc.maxDiscountAmount || 0,
             firstOrderOnly: Boolean(doc.firstOrderOnly),
+            adminOnly: Boolean(doc.adminOnly),
+            waiveAllFees: Boolean(doc.waiveAllFees),
             restaurantId: doc.restaurantId ? String(doc.restaurantId) : undefined,
             validUntil: new Date(doc.validUntil).toISOString(),
             isActive: Boolean(doc.isActive),
@@ -616,7 +627,7 @@ export const Store = {
     return {
       coupon: found,
       validFrom: new Date(0).toISOString(),
-      usageLimit: 10000,
+      usageLimit: found.adminOnly ? 999999 : 10000,
       usedCount: 0,
     };
   },
@@ -1842,6 +1853,41 @@ export const Store = {
       }));
     }
     return mem.partnerInquiries;
+  },
+
+  async findLatestInquiryByEmail(
+    email: string,
+    type?: 'RESTAURANT' | 'DELIVERY'
+  ): Promise<PartnerInquiry | null> {
+    const normalized = email.trim().toLowerCase();
+    if (!normalized) return null;
+    if (useMongo()) {
+      const q: Record<string, unknown> = { email: normalized };
+      if (type) q.type = type;
+      const d: any = await Models.PartnerInquiry.findOne(q).sort({ createdAt: -1 }).lean();
+      if (!d) return null;
+      return {
+        id: String(d._id),
+        type: d.type,
+        name: d.name,
+        businessName: d.businessName,
+        phone: d.phone,
+        email: d.email,
+        area: d.area,
+        status: d.status,
+        createdAt: new Date(d.createdAt).toISOString(),
+      };
+    }
+    return (
+      mem.partnerInquiries.find(
+        (inq) => inq.email.toLowerCase() === normalized && (!type || inq.type === type)
+      ) || null
+    );
+  },
+
+  async listRestaurantsByOwner(ownerUserId: string): Promise<DemoRestaurant[]> {
+    const all = await this.listRestaurants({});
+    return all.filter((r) => r.ownerUserId === ownerUserId);
   },
 
   async updatePartnerInquiryStatus(

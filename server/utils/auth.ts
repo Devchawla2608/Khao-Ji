@@ -110,6 +110,7 @@ export function calculateBill(params: {
     discountValue: number;
     minOrderAmount: number;
     maxDiscountAmount: number;
+    waiveAllFees?: boolean;
   } | null;
 }): BillCalculation {
   const cfg = params.feeConfig;
@@ -142,6 +143,22 @@ export function calculateBill(params: {
   const otherCharges =
     subtotal > 0 && cfg?.otherChargesEnabled ? Math.max(0, Math.round(cfg.otherChargesAmount || 0)) : 0;
   const otherChargesLabel = otherCharges > 0 ? cfg?.otherChargesLabel || 'Other charges' : '';
+
+  if (params.coupon?.waiveAllFees && subtotal >= params.coupon.minOrderAmount) {
+    const fullWaiver = subtotal + packagingFee + deliveryFee + platformFee + rainFee + otherCharges;
+    return {
+      subtotal,
+      packagingFee,
+      deliveryFee,
+      platformFee,
+      rainFee,
+      otherCharges,
+      otherChargesLabel,
+      taxAmount: 0,
+      discountAmount: fullWaiver,
+      grandTotal: 0,
+    };
+  }
 
   let discountAmount = 0;
   if (params.coupon && subtotal >= params.coupon.minOrderAmount) {

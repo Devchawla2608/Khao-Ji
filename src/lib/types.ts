@@ -114,6 +114,8 @@ export interface Coupon {
   minOrderAmount: number;
   maxDiscountAmount: number;
   firstOrderOnly: boolean;
+  adminOnly?: boolean;
+  waiveAllFees?: boolean;
   restaurantId?: string;
   validUntil: string;
 }
@@ -260,6 +262,8 @@ export interface HealthInfo {
   integrations: {
     mongodb: boolean;
     directUpi: boolean;
+    razorpay?: boolean;
+    autoVerifyPayments?: boolean;
     cloudinary: boolean;
     fcm: boolean;
     smsOtp: boolean;

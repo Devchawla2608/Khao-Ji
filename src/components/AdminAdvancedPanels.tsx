@@ -726,6 +726,127 @@ export function AdminPartnerWorkflowPanel({
           </div>
         )}
       </div>
+      <AdminDeliveryRulesPanel toast={toast} />
     </div>
   );
 }
+
+function AdminDeliveryRulesPanel({
+  toast,
+}: {
+  toast: (msg: string, type?: 'success' | 'error' | 'info') => void;
+}) {
+  const [rules, setRules] = useState<any>(null);
+  const [live, setLive] = useState<{ agents: any[]; activeDeliveries: any[]; sosEvents: any[] } | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const load = useCallback(() => {
+    apiFetch<{ rules: any }>('/api/admin/delivery-rules').then((r) => setRules(r.rules)).catch(() => {});
+    apiFetch<{ agents: any[]; activeDeliveries: any[]; sosEvents: any[] }>('/api/admin/delivery-live')
+      .then(setLive)
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const saveRules = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rules) return;
+    setSaving(true);
+    try {
+      const res = await apiFetch<{ rules: any }>('/api/admin/delivery-rules', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          baseFeePerOrder: Number(rules.baseFeePerOrder) || 25,
+          perKmRate: Number(rules.perKmRate) || 8,
+          peakHourBonus: Number(rules.peakHourBonus) || 0,
+          rainBonus: Number(rules.rainBonus) || 0,
+          rainModeActive: Boolean(rules.rainModeActive),
+          surgeBonus: Number(rules.surgeBonus) || 0,
+          fiveDeliveryBonus: Number(rules.fiveDeliveryBonus) || 0,
+          tenDeliveryBonus: Number(rules.tenDeliveryBonus) || 0,
+          weeklyTargetCount: Number(rules.weeklyTargetCount) || 35,
+          weeklyTargetBonus: Number(rules.weeklyTargetBonus) || 0,
+          minWithdrawalAmount: Number(rules.minWithdrawalAmount) || 100,
+        }),
+      });
+      setRules(res.rules);
+      toast('Delivery payout & incentive rules saved', 'success');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Unable to save delivery rules', 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (!rules) return null;
+
+  return (
+    <div className="p-5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="font-display text-base font-semibold">Delivery Payout Rules, Incentives &amp; Live SOS</h3>
+        {live && (
+          <span className="text-xs font-mono text-zinc-500">
+            Online Riders: {live.agents.filter((a) => a.isOnline).length} · Active Drops: {live.activeDeliveries.length} · SOS: {live.sosEvents.filter((s) => !s.resolved).length}
+          </span>
+        )}
+      </div>
+
+      {live && live.sosEvents.length > 0 && (
+        <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 space-y-1 text-xs">
+          <p className="font-bold text-red-800 dark:text-red-300">Recent Emergency SOS Alerts</p>
+          {live.sosEvents.slice(0, 3).map((s) => (
+            <p key={s.id} className="text-red-900 dark:text-red-200">
+              <strong>{s.userName}</strong>: {s.note}
+              {typeof s.lat === 'number' && typeof s.lng === 'number' ? ` (${s.lat.toFixed(4)}, ${s.lng.toFixed(4)})` : ''}
+            </p>
+          ))}
+        </div>
+      )}
+
+      <form onSubmit={saveRules} className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+        {[
+          ['baseFeePerOrder', 'Base Fee (₹)'],
+          ['perKmRate', 'Per km Rate (₹)'],
+          ['peakHourBonus', 'Peak Bonus (₹)'],
+          ['rainBonus', 'Rain Bonus (₹)'],
+          ['surgeBonus', 'Surge / Weekend (₹)'],
+          ['fiveDeliveryBonus', '5-Order Target (₹)'],
+          ['tenDeliveryBonus', '10-Order Target (₹)'],
+          ['minWithdrawalAmount', 'Min Withdrawal (₹)'],
+        ].map(([key, label]) => (
+          <label key={key} className="space-y-1">
+            <span className="text-zinc-500">{label}</span>
+            <input
+              type="number"
+              min={0}
+              value={rules[key] ?? 0}
+              onChange={(e) => setRules((r: any) => ({ ...r, [key]: e.target.value }))}
+              className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 font-mono"
+            />
+          </label>
+        ))}
+        <label className="col-span-2 flex items-center gap-2 pt-2">
+          <input
+            type="checkbox"
+            checked={Boolean(rules.rainModeActive)}
+            onChange={(e) => setRules((r: any) => ({ ...r, rainModeActive: e.target.checked }))}
+          />
+          Enable Rain Mode Surge Bonus across all delivery orders
+        </label>
+        <div className="col-span-2 flex justify-end items-center">
+          <button
+            type="submit"
+            disabled={saving}
+            className="px-4 py-2 text-xs font-semibold text-white bg-[#D9480F] rounded-lg disabled:opacity-60"
+          >
+            {saving ? 'Saving…' : 'Save Delivery Rules'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+

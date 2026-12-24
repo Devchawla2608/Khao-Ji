@@ -423,15 +423,25 @@ export function OrdersPage({ orderId }: { orderId?: string }) {
             </section>
           )}
 
-        {/* Direct UPI QR & UTR Submission Card */}
+        {/* Auto-Verified UPI Payment Status Card */}
         {detail.paymentMethod === 'DIRECT_UPI' && detail.status !== 'CANCELLED' && (
           <UpiPaymentCard
             order={detail}
             merchantId={health?.upi?.merchantId || ''}
             merchantName={health?.upi?.merchantName || 'Khao Ji'}
+            isAdmin={user?.role === 'SUPER_ADMIN'}
+            autoVerify={Boolean(health?.integrations?.autoVerifyPayments)}
             onUpdated={(updated) => setDetail(updated)}
             onCopy={(msg) => toast(msg, 'success')}
           />
+        )}
+        {detail.paymentMethod === 'ADMIN_COUPON' && (
+          <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 flex items-center gap-3 text-sm text-emerald-900 dark:text-emerald-200">
+            <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-700 dark:text-emerald-400" />
+            <p className="font-medium">
+              Admin coupon ({detail.couponCode || 'ADMIN100'}) applied — order placed at ₹0 without payment.
+            </p>
+          </div>
         )}
 
         {/* Map Route + Summary */}

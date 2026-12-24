@@ -77,6 +77,7 @@ export interface DemoRestaurant {
   isDemo: boolean;
   offerBanner: string;
   operatingHours: string;
+  ownerUserId?: string;
 }
 
 export interface DemoCoupon {
@@ -89,6 +90,8 @@ export interface DemoCoupon {
   minOrderAmount: number;
   maxDiscountAmount: number;
   firstOrderOnly: boolean;
+  adminOnly?: boolean;
+  waiveAllFees?: boolean;
   restaurantId?: string;
   validUntil: string;
   isActive: boolean;
@@ -782,6 +785,21 @@ export const DEMO_COUPONS: DemoCoupon[] = [
     maxDiscountAmount: 40,
     firstOrderOnly: false,
     validUntil: '2027-03-31T23:59:59.000Z',
+    isActive: true,
+  },
+  {
+    id: 'cpn-admin-100',
+    code: 'ADMIN100',
+    title: 'Admin Free Test Order (100% Off)',
+    description: 'Super Admin exclusive coupon — waives item subtotal, delivery, packaging, platform fees, and GST so total is ₹0.',
+    discountType: 'PERCENTAGE',
+    discountValue: 100,
+    minOrderAmount: 0,
+    maxDiscountAmount: 0,
+    firstOrderOnly: false,
+    adminOnly: true,
+    waiveAllFees: true,
+    validUntil: '2035-12-31T23:59:59.000Z',
     isActive: true,
   },
 ];

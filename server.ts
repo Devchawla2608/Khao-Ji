@@ -4,7 +4,7 @@ import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 import { z } from 'zod';
-import { APP_CONFIG, isDirectUpiConfigured, isEnvAdminConfigured } from './server/config.ts';
+import { APP_CONFIG, isDirectUpiConfigured, isEnvAdminConfigured, isRazorpayConfigured } from './server/config.ts';
 import { connectMongo, getMongoStatus } from './server/db/connect.ts';
 import { COLLECTION_NAMES } from './server/models/index.ts';
 import { POPULAR_CUISINES } from './server/db/seedData.ts';
@@ -30,6 +30,9 @@ import { isFast2SmsConfigured, sendFast2SmsOtp } from './server/utils/sms.ts';
 import { isSmtpConfigured, sendVerificationOtpEmail, sendWelcomeEmail } from './server/utils/email.ts';
 import { AdminStore } from './server/db/adminStore.ts';
 import { ADMIN_PERMISSIONS, ADMIN_SUB_ROLES, OpsStore, hasAdminPermission } from './server/db/opsStore.ts';
+import { RestaurantPortalStore, isWithinOperatingHours } from './server/db/restaurantPortalStore.ts';
+import { DeliveryPortalStore, haversineKm } from './server/db/deliveryPortalStore.ts';
+import { DEMO_ACCOUNT_CATALOG, ensureDemoPreviewUsers } from './server/db/demoPreviewUsers.ts';
 import {
   createRateLimiter,
   isValidImageDataUri,
@@ -98,6 +101,174 @@ async function notifyUsersByRole(
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
+
+// =========================================================================
+// AUTOMATED UPI PAYMENT SESSIONS & RAZORPAY WEBHOOK
+// =========================================================================
+interface UpiPaymentSession {
+  paymentRef: string;
+  userId: string;
+  amount: number;
+  status: 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED';
+  gatewayMode: 'razorpay' | 'direct_upi' | 'admin_free';
+  razorpayQrId?: string;
+  qrImageUrl?: string;
+  upiUri: string;
+  gatewayPaymentId?: string;
+  verifiedAt?: string;
+  expiresAt: number;
+  consumedOrderId?: string;
+  couponCode?: string | null;
+}
+
+const upiSessions = new Map<string, UpiPaymentSession>();
+
+function pruneExpiredUpiSessions() {
+  const now = Date.now();
+  for (const [ref, sess] of upiSessions.entries()) {
+    if (now - sess.expiresAt > 60 * 60_000) {
+      upiSessions.delete(ref);
+    }
+  }
+}
+
+function buildServerUpiUri(params: {
+  merchantId: string;
+  merchantName: string;
+  amount: number;
+  note: string;
+}): string {
+  const qs = new URLSearchParams({
+    pa: params.merchantId,
+    pn: params.merchantName,
+    am: params.amount.toFixed(2),
+    cu: 'INR',
+    tr: params.note,
+    tn: params.note,
+  });
+  return `upi://pay?${qs.toString()}`;
+}
+
+function razorpayAuthHeader(): string {
+  return `Basic ${Buffer.from(`${APP_CONFIG.razorpay.keyId}:${APP_CONFIG.razorpay.keySecret}`).toString('base64')}`;
+}
+
+async function createRazorpayDynamicQr(params: {
+  paymentRef: string;
+  amountRupees: number;
+  description: string;
+  expiresAtUnix: number;
+}): Promise<{ qrId: string; imageUrl: string }> {
+  const res = await fetch('https://api.razorpay.com/v1/payments/qr_codes', {
+    method: 'POST',
+    headers: {
+      Authorization: razorpayAuthHeader(),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      type: 'upi_qr',
+      name: APP_CONFIG.upi.merchantName || 'Khao Ji',
+      usage: 'single_use',
+      fixed_amount: true,
+      payment_amount: Math.round(params.amountRupees * 100),
+      description: params.description.slice(0, 100),
+      close_by: params.expiresAtUnix,
+      notes: { paymentRef: params.paymentRef },
+    }),
+  });
+  const data: any = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.id || !data?.image_url) {
+    throw new Error(data?.error?.description || 'Failed to generate Razorpay dynamic UPI QR.');
+  }
+  return { qrId: String(data.id), imageUrl: String(data.image_url) };
+}
+
+async function checkRazorpayQrPayment(
+  qrId: string,
+  expectedAmountRupees: number
+): Promise<{ paid: boolean; paymentId?: string }> {
+  const res = await fetch(`https://api.razorpay.com/v1/payments/qr_codes/${encodeURIComponent(qrId)}/payments`, {
+    headers: { Authorization: razorpayAuthHeader() },
+  });
+  if (!res.ok) return { paid: false };
+  const data: any = await res.json().catch(() => ({}));
+  const items: any[] = Array.isArray(data?.items) ? data.items : [];
+  const expectedPaise = Math.round(expectedAmountRupees * 100);
+  const match = items.find(
+    (p) =>
+      (p.status === 'captured' || p.status === 'authorized') &&
+      Number(p.amount) >= expectedPaise
+  );
+  if (!match) return { paid: false };
+  const refId =
+    match.acquirer_data?.rrn ||
+    match.acquirer_data?.upi_transaction_id ||
+    match.id;
+  return { paid: true, paymentId: String(refId) };
+}
+
+// Raw-body Razorpay webhook for instant HMAC-SHA256 verified auto-confirmation
+app.post(
+  '/api/payments/webhook/razorpay',
+  express.raw({ type: 'application/json', limit: '256kb' }),
+  (req, res) => {
+    const secret = APP_CONFIG.razorpay.webhookSecret;
+    if (!secret) {
+      res.status(503).json({ error: 'Razorpay webhook secret is not configured.' });
+      return;
+    }
+    const sig = String(req.headers['x-razorpay-signature'] || '');
+    const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from('');
+    const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+    const sigBuf = Buffer.from(sig, 'utf8');
+    const expBuf = Buffer.from(expected, 'utf8');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      res.status(401).json({ error: 'Invalid webhook signature.' });
+      return;
+    }
+
+    let event: any = null;
+    try {
+      event = JSON.parse(rawBody.toString('utf8'));
+    } catch {
+      res.status(400).json({ error: 'Malformed webhook payload.' });
+      return;
+    }
+
+    const eventName = String(event?.event || '');
+    const qrId = event?.payload?.qr_code?.entity?.id || event?.payload?.payment?.entity?.qr_code_id;
+    const paymentEntity = event?.payload?.payment?.entity;
+    const paymentRefFromNotes =
+      paymentEntity?.notes?.paymentRef || event?.payload?.qr_code?.entity?.notes?.paymentRef;
+
+    if (
+      eventName === 'qr_code.credited' ||
+      eventName === 'payment.captured' ||
+      eventName === 'order.paid'
+    ) {
+      const paymentId = String(
+        paymentEntity?.acquirer_data?.rrn ||
+          paymentEntity?.acquirer_data?.upi_transaction_id ||
+          paymentEntity?.id ||
+          `RZP-${Date.now()}`
+      );
+      const paidPaise = Number(paymentEntity?.amount || 0);
+      for (const sess of upiSessions.values()) {
+        const matchesRef = paymentRefFromNotes && sess.paymentRef === String(paymentRefFromNotes);
+        const matchesQr = qrId && sess.razorpayQrId === String(qrId);
+        if ((matchesRef || matchesQr) && sess.status === 'PENDING') {
+          if (paidPaise === 0 || paidPaise >= Math.round(sess.amount * 100)) {
+            sess.status = 'PAID';
+            sess.gatewayPaymentId = paymentId;
+            sess.verifiedAt = new Date().toISOString();
+          }
+        }
+      }
+    }
+
+    res.json({ received: true });
+  }
+);
 
 // Allow larger JSON body strictly on the authenticated image upload route (max 4 MB image -> ~5.5 MB base64)
 app.post(
@@ -170,7 +341,13 @@ const getCartOwnerKey = (req: AuthedRequest): string => {
   return 'guest:default-session';
 };
 
-async function buildCartResponse(ownerKey: string, userLat?: number, userLng?: number, fulfillmentType: 'DELIVERY' | 'TAKEAWAY' = 'DELIVERY') {
+async function buildCartResponse(
+  ownerKey: string,
+  userLat?: number,
+  userLng?: number,
+  fulfillmentType: 'DELIVERY' | 'TAKEAWAY' = 'DELIVERY',
+  userRole?: string
+) {
   const cart = await Store.getCart(ownerKey);
   if (!cart.restaurantId || cart.items.length === 0) {
     return {
@@ -201,7 +378,7 @@ async function buildCartResponse(ownerKey: string, userLat?: number, userLng?: n
     cart.items = [];
     cart.restaurantId = null;
     await Store.saveCart(cart);
-    return buildCartResponse(ownerKey, userLat, userLng, fulfillmentType);
+    return buildCartResponse(ownerKey, userLat, userLng, fulfillmentType, userRole);
   }
 
   const distanceKm = calculateHaversineKm(
@@ -216,7 +393,7 @@ async function buildCartResponse(ownerKey: string, userLat?: number, userLng?: n
   const userIdForCoupon = ownerKey.startsWith('user:') ? ownerKey.slice(5) : undefined;
   const [couponCheck, feeConfig] = await Promise.all([
     cart.couponCode
-      ? validateCouponForUser(cart.couponCode, subtotal, restaurant.id, userIdForCoupon)
+      ? validateCouponForUser(cart.couponCode, subtotal, restaurant.id, userIdForCoupon, userRole)
       : Promise.resolve({ ok: false as const, coupon: null, error: '' }),
     AdminStore.getSettings(),
   ]);
@@ -277,6 +454,8 @@ app.get('/api/health', (_req, res) => {
     integrations: {
       mongodb: getMongoStatus().connected,
       directUpi: isDirectUpiConfigured(),
+      razorpay: isRazorpayConfigured(),
+      autoVerifyPayments: isRazorpayConfigured(),
       cloudinary: APP_CONFIG.cloudinary.configured,
       fcm: APP_CONFIG.fcm.configured,
       smsOtp: APP_CONFIG.sms.configured,
@@ -305,11 +484,15 @@ async function validateCouponForUser(
   code: string,
   subtotal: number,
   restaurantId?: string,
-  userId?: string
+  userId?: string,
+  userRole?: string
 ): Promise<{ ok: true; coupon: any } | { ok: false; coupon: null; error: string }> {
   const meta = await Store.findCouponMetaByCode(code);
   if (!meta || !meta.coupon.isActive) {
     return { ok: false, coupon: null, error: 'Coupon code is invalid or expired.' };
+  }
+  if (meta.coupon.adminOnly && userRole !== 'SUPER_ADMIN') {
+    return { ok: false, coupon: null, error: 'This coupon is restricted to platform administrators.' };
   }
   const now = Date.now();
   if (new Date(meta.validFrom).getTime() > now) {
@@ -318,7 +501,7 @@ async function validateCouponForUser(
   if (new Date(meta.coupon.validUntil).getTime() < now) {
     return { ok: false, coupon: null, error: `Coupon ${meta.coupon.code} has expired.` };
   }
-  if (meta.usedCount >= meta.usageLimit) {
+  if (!meta.coupon.adminOnly && meta.usedCount >= meta.usageLimit) {
     return { ok: false, coupon: null, error: `Coupon ${meta.coupon.code} has reached its usage limit.` };
   }
   if (subtotal < meta.coupon.minOrderAmount) {
@@ -638,6 +821,49 @@ app.post('/api/auth/login', async (req, res) => {
   });
   const { passwordHash: _ph, ...safeUser } = user;
   res.json({ token, user: safeUser });
+});
+
+// Preview-mode-only dummy accounts for dashboard inspection (strictly disabled when MongoDB is connected)
+app.get('/api/auth/demo-availability', (_req, res) => {
+  const available = !getMongoStatus().connected;
+  res.json({
+    available,
+    accounts: available ? DEMO_ACCOUNT_CATALOG : [],
+  });
+});
+
+app.post('/api/auth/demo-session', (req, res) => {
+  if (getMongoStatus().connected) {
+    res.status(404).json({ error: 'Demo preview accounts are disabled when a database is connected.' });
+    return;
+  }
+  const parsed = z
+    .object({ role: z.enum(['CUSTOMER', 'RESTAURANT_OWNER', 'DELIVERY_PARTNER']) })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Choose CUSTOMER, RESTAURANT_OWNER, or DELIVERY_PARTNER.' });
+    return;
+  }
+  const user = ensureDemoPreviewUsers(parsed.data.role);
+  if (!user) {
+    res.status(404).json({ error: 'Demo preview accounts are unavailable.' });
+    return;
+  }
+  const token = signToken({
+    userId: user.id,
+    role: user.role,
+    name: user.name,
+    email: user.email,
+    phone: user.phone,
+    tokenVersion: Number(user.tokenVersion || 0),
+  });
+  const descriptor = DEMO_ACCOUNT_CATALOG.find((a) => a.key === parsed.data.role);
+  const { passwordHash: _ph, ...safeUser } = user;
+  res.json({
+    token,
+    user: safeUser,
+    redirectTo: descriptor?.redirectTo || '/',
+  });
 });
 
 // Phone OTP with rate limiting (60s cooldown)
@@ -972,8 +1198,10 @@ app.get('/api/search', async (req, res) => {
 // =========================================================================
 // COUPONS
 // =========================================================================
-app.get('/api/coupons', async (_req, res) => {
-  const coupons = await Store.listCoupons();
+app.get('/api/coupons', attachOptionalAuth, async (req: AuthedRequest, res) => {
+  const all = await Store.listCoupons();
+  const isAdmin = req.user?.role === 'SUPER_ADMIN';
+  const coupons = isAdmin ? all : all.filter((c) => !c.adminOnly);
   res.json({ coupons });
 });
 
@@ -993,7 +1221,8 @@ app.post('/api/coupons/validate', attachOptionalAuth, async (req: AuthedRequest,
     parsed.data.code,
     parsed.data.subtotal,
     parsed.data.restaurantId,
-    req.user?.userId
+    req.user?.userId,
+    req.user?.role
   );
   if (!check.ok) {
     res.status(400).json({ error: check.error });
@@ -1010,7 +1239,7 @@ app.get('/api/cart', attachOptionalAuth, async (req: AuthedRequest, res) => {
   const lat = req.query.lat ? Number(req.query.lat) : undefined;
   const lng = req.query.lng ? Number(req.query.lng) : undefined;
   const fulfillment = req.query.fulfillment === 'TAKEAWAY' ? 'TAKEAWAY' : 'DELIVERY';
-  res.json(await buildCartResponse(ownerKey, lat, lng, fulfillment));
+  res.json(await buildCartResponse(ownerKey, lat, lng, fulfillment, req.user?.role));
 });
 
 const addCartItemSchema = z.object({
@@ -1100,7 +1329,7 @@ app.post('/api/cart/items', attachOptionalAuth, async (req: AuthedRequest, res) 
   }
 
   await Store.saveCart(cart);
-  res.json(await buildCartResponse(ownerKey));
+  res.json(await buildCartResponse(ownerKey, undefined, undefined, 'DELIVERY', req.user?.role));
 });
 
 app.patch('/api/cart/items/:itemKey', attachOptionalAuth, async (req: AuthedRequest, res) => {
@@ -1124,7 +1353,7 @@ app.patch('/api/cart/items/:itemKey', attachOptionalAuth, async (req: AuthedRequ
     target.quantity = parsed.data.quantity;
   }
   await Store.saveCart(cart);
-  res.json(await buildCartResponse(ownerKey));
+  res.json(await buildCartResponse(ownerKey, undefined, undefined, 'DELIVERY', req.user?.role));
 });
 
 app.delete('/api/cart/items/:itemKey', attachOptionalAuth, async (req: AuthedRequest, res) => {
@@ -1133,7 +1362,7 @@ app.delete('/api/cart/items/:itemKey', attachOptionalAuth, async (req: AuthedReq
   const key = decodeURIComponent(req.params.itemKey);
   cart.items = cart.items.filter((i) => i.itemKey !== key);
   await Store.saveCart(cart);
-  res.json(await buildCartResponse(ownerKey));
+  res.json(await buildCartResponse(ownerKey, undefined, undefined, 'DELIVERY', req.user?.role));
 });
 
 app.post('/api/cart/coupon', attachOptionalAuth, async (req: AuthedRequest, res) => {
@@ -1149,7 +1378,8 @@ app.post('/api/cart/coupon', attachOptionalAuth, async (req: AuthedRequest, res)
     parsed.data.code,
     subtotal,
     cart.restaurantId || undefined,
-    req.user?.userId
+    req.user?.userId,
+    req.user?.role
   );
   if (!check.ok) {
     res.status(400).json({ error: check.error });
@@ -1157,7 +1387,7 @@ app.post('/api/cart/coupon', attachOptionalAuth, async (req: AuthedRequest, res)
   }
   cart.couponCode = check.coupon.code;
   await Store.saveCart(cart);
-  res.json(await buildCartResponse(ownerKey));
+  res.json(await buildCartResponse(ownerKey, undefined, undefined, 'DELIVERY', req.user?.role));
 });
 
 app.delete('/api/cart/coupon', attachOptionalAuth, async (req: AuthedRequest, res) => {
@@ -1165,7 +1395,7 @@ app.delete('/api/cart/coupon', attachOptionalAuth, async (req: AuthedRequest, re
   const cart = await Store.getCart(ownerKey);
   cart.couponCode = null;
   await Store.saveCart(cart);
-  res.json(await buildCartResponse(ownerKey));
+  res.json(await buildCartResponse(ownerKey, undefined, undefined, 'DELIVERY', req.user?.role));
 });
 
 app.delete('/api/cart', attachOptionalAuth, async (req: AuthedRequest, res) => {
@@ -1175,7 +1405,7 @@ app.delete('/api/cart', attachOptionalAuth, async (req: AuthedRequest, res) => {
   cart.restaurantId = null;
   cart.couponCode = null;
   await Store.saveCart(cart);
-  res.json(await buildCartResponse(ownerKey));
+  res.json(await buildCartResponse(ownerKey, undefined, undefined, 'DELIVERY', req.user?.role));
 });
 
 // =========================================================================
@@ -1309,7 +1539,7 @@ const upiIntentSchema = z.object({
 
 const checkoutSchema = z.object({
   fulfillmentType: z.enum(['DELIVERY', 'TAKEAWAY']).default('DELIVERY'),
-  paymentMethod: z.enum(['DIRECT_UPI', 'COD']).default('DIRECT_UPI'),
+  paymentMethod: z.enum(['DIRECT_UPI', 'COD', 'ADMIN_COUPON']).default('DIRECT_UPI'),
   utr: z
     .string()
     .trim()
@@ -1322,8 +1552,9 @@ const checkoutSchema = z.object({
   address: addressPayloadSchema.optional(),
 });
 
-// Step 1: Validate cart, address, serviceability, and lock payable amount BEFORE creating any order
+// Step 1: Validate cart, address, serviceability, and create an auto-verifiable UPI payment session (NO order created yet)
 app.post('/api/payments/upi-intent', requireAuth, async (req: AuthedRequest, res) => {
+  pruneExpiredUpiSessions();
   const parsed = upiIntentSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid payment details.' });
@@ -1336,20 +1567,23 @@ app.post('/api/payments/upi-intent', requireAuth, async (req: AuthedRequest, res
     return;
   }
 
-  if (!isDirectUpiConfigured()) {
-    res.status(400).json({
-      error:
-        'Merchant UPI ID is not configured yet. Add MERCHANT_UPI_ID and MERCHANT_UPI_NAME in Settings → Secrets to accept Direct UPI payments.',
-      code: 'UPI_NOT_CONFIGURED',
-    });
-    return;
-  }
-
   const ownerKey = getCartOwnerKey(req);
-  let cartState = await buildCartResponse(ownerKey, address?.lat, address?.lng, fulfillmentType);
+  let cartState = await buildCartResponse(
+    ownerKey,
+    address?.lat,
+    address?.lng,
+    fulfillmentType,
+    req.user!.role
+  );
   if (cartState.items.length === 0 && typeof req.headers['x-guest-id'] === 'string') {
     const guestKey = `guest:${String(req.headers['x-guest-id']).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)}`;
-    cartState = await buildCartResponse(guestKey, address?.lat, address?.lng, fulfillmentType);
+    cartState = await buildCartResponse(
+      guestKey,
+      address?.lat,
+      address?.lng,
+      fulfillmentType,
+      req.user!.role
+    );
   }
 
   if (!cartState.restaurant || cartState.items.length === 0) {
@@ -1377,11 +1611,78 @@ app.post('/api/payments/upi-intent', requireAuth, async (req: AuthedRequest, res
 
   const payableAmount = Math.max(0, cartState.bill.grandTotal - loyaltyDiscount);
   const paymentRef = `KJ-${Date.now().toString().slice(-6)}-${crypto.randomInt(100, 999)}`;
+  const expiresAt = Date.now() + 15 * 60_000;
+  const isAdminFree = payableAmount === 0 && req.user!.role === 'SUPER_ADMIN';
+
+  if (!isAdminFree && !isRazorpayConfigured() && !isDirectUpiConfigured()) {
+    res.status(400).json({
+      error:
+        'Payment gateway is not configured yet. Add RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET (recommended for automatic QR verification) or MERCHANT_UPI_ID in Settings → Secrets.',
+      code: 'UPI_NOT_CONFIGURED',
+    });
+    return;
+  }
+
+  let gatewayMode: 'razorpay' | 'direct_upi' | 'admin_free' = isAdminFree
+    ? 'admin_free'
+    : isRazorpayConfigured()
+    ? 'razorpay'
+    : 'direct_upi';
+  let razorpayQrId: string | undefined;
+  let qrImageUrl: string | undefined;
+  let upiUri = '';
+
+  if (gatewayMode === 'razorpay') {
+    try {
+      const qr = await createRazorpayDynamicQr({
+        paymentRef,
+        amountRupees: payableAmount,
+        description: `Khao Ji order ${paymentRef} - ${cartState.restaurant.name}`,
+        expiresAtUnix: Math.floor(expiresAt / 1000),
+      });
+      razorpayQrId = qr.qrId;
+      qrImageUrl = qr.imageUrl;
+    } catch (err) {
+      if (isDirectUpiConfigured()) {
+        gatewayMode = 'direct_upi';
+      } else {
+        res.status(502).json({
+          error: err instanceof Error ? err.message : 'Unable to generate dynamic payment QR.',
+        });
+        return;
+      }
+    }
+  }
+
+  if (gatewayMode === 'direct_upi') {
+    upiUri = buildServerUpiUri({
+      merchantId: APP_CONFIG.upi.merchantId,
+      merchantName: APP_CONFIG.upi.merchantName,
+      amount: payableAmount,
+      note: paymentRef,
+    });
+  }
+
+  upiSessions.set(paymentRef, {
+    paymentRef,
+    userId: req.user!.userId,
+    amount: payableAmount,
+    status: isAdminFree ? 'PAID' : 'PENDING',
+    gatewayMode,
+    razorpayQrId,
+    qrImageUrl,
+    upiUri,
+    gatewayPaymentId: isAdminFree ? `ADMIN-FREE-${paymentRef}` : undefined,
+    verifiedAt: isAdminFree ? new Date().toISOString() : undefined,
+    expiresAt,
+    couponCode: cartState.couponCode || null,
+  });
 
   res.json({
     paymentRef,
     payableAmount,
     loyaltyDiscount,
+    couponCode: cartState.couponCode || null,
     bill: {
       ...cartState.bill,
       discountAmount: cartState.bill.discountAmount + loyaltyDiscount,
@@ -1390,15 +1691,91 @@ app.post('/api/payments/upi-intent', requireAuth, async (req: AuthedRequest, res
     merchantId: APP_CONFIG.upi.merchantId,
     merchantName: APP_CONFIG.upi.merchantName,
     restaurantName: cartState.restaurant.name,
+    gatewayMode,
+    qrImageUrl: qrImageUrl || null,
+    upiUri,
+    expiresAt: new Date(expiresAt).toISOString(),
+    autoVerifySupported: gatewayMode === 'razorpay' || gatewayMode === 'admin_free',
   });
 });
 
-// Step 2: Create order ONLY AFTER customer pays via UPI and submits a valid 12-digit UTR
+// Auto-poll payment verification status (checks Razorpay API server-side when configured)
+app.get('/api/payments/status/:paymentRef', requireAuth, async (req: AuthedRequest, res) => {
+  const ref = String(req.params.paymentRef || '').trim();
+  const sess = upiSessions.get(ref);
+  if (!sess) {
+    res.status(404).json({ error: 'Payment session not found or expired.' });
+    return;
+  }
+  if (sess.userId !== req.user!.userId && req.user!.role !== 'SUPER_ADMIN') {
+    res.status(403).json({ error: 'Not authorized to check this payment session.' });
+    return;
+  }
+
+  if (sess.status === 'PENDING' && Date.now() > sess.expiresAt) {
+    sess.status = 'EXPIRED';
+  }
+
+  if (sess.status === 'PENDING' && sess.gatewayMode === 'razorpay' && sess.razorpayQrId) {
+    try {
+      const check = await checkRazorpayQrPayment(sess.razorpayQrId, sess.amount);
+      if (check.paid) {
+        sess.status = 'PAID';
+        sess.gatewayPaymentId = check.paymentId;
+        sess.verifiedAt = new Date().toISOString();
+      }
+    } catch {
+      // Transient gateway poll error; client retries on next interval
+    }
+  }
+
+  res.json({
+    paymentRef: sess.paymentRef,
+    status: sess.status,
+    amount: sess.amount,
+    gatewayMode: sess.gatewayMode,
+    gatewayPaymentId: sess.gatewayPaymentId || null,
+    verifiedAt: sess.verifiedAt || null,
+    expiresAt: new Date(sess.expiresAt).toISOString(),
+  });
+});
+
+// Super Admin only: confirm a pending test payment session to exercise the auto-proceed flow without paying
+app.post(
+  '/api/payments/admin-confirm',
+  requireAuth,
+  requireRole(['SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const parsed = z.object({ paymentRef: z.string().trim().min(4).max(64) }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid payment reference.' });
+      return;
+    }
+    const sess = upiSessions.get(parsed.data.paymentRef);
+    if (!sess) {
+      res.status(404).json({ error: 'Payment session not found or expired.' });
+      return;
+    }
+    if (sess.status !== 'PAID') {
+      sess.status = 'PAID';
+      sess.gatewayPaymentId = `ADMIN-VERIFIED-${Date.now().toString().slice(-6)}`;
+      sess.verifiedAt = new Date().toISOString();
+    }
+    res.json({
+      paymentRef: sess.paymentRef,
+      status: sess.status,
+      gatewayPaymentId: sess.gatewayPaymentId,
+      verifiedAt: sess.verifiedAt,
+    });
+  }
+);
+
+// Step 2: Create order automatically once payment session is server-verified, OR via ADMIN100 (₹0), OR via COD
 app.post('/api/orders/checkout', requireAuth, async (req: AuthedRequest, res) => {
   const parsed = checkoutSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
-      error: parsed.error.issues[0]?.message || 'Direct UPI payment with a valid 12-digit UTR is required to place an order.',
+      error: parsed.error.issues[0]?.message || 'Invalid checkout request.',
     });
     return;
   }
@@ -1422,42 +1799,23 @@ app.post('/api/orders/checkout', requireAuth, async (req: AuthedRequest, res) =>
   const feeSettings = await AdminStore.getSettings();
   const isCod = paymentMethod === 'COD';
 
-  if (isCod) {
-    if (!feeSettings.codEnabled) {
-      res.status(400).json({ error: 'Cash on Delivery is currently disabled. Please pay via Direct UPI.' });
-      return;
-    }
-  } else {
-    if (!isDirectUpiConfigured()) {
-      res.status(400).json({
-        error:
-          'Merchant UPI ID is not configured yet. Add MERCHANT_UPI_ID and MERCHANT_UPI_NAME in Settings → Secrets to accept Direct UPI payments.',
-        code: 'UPI_NOT_CONFIGURED',
-      });
-      return;
-    }
-    if (!utr || !/^\d{12}$/.test(utr)) {
-      res.status(400).json({ error: 'Enter a valid 12-digit numeric UPI UTR / reference number.' });
-      return;
-    }
-    if (await Store.isUtrUsed(utr)) {
-      res.status(409).json({
-        error: 'This 12-digit UTR reference has already been used on another order. Please enter your new payment UTR.',
-      });
-      return;
-    }
-  }
-
   const ownerKey = getCartOwnerKey(req);
   let cartState = await buildCartResponse(
     ownerKey,
     address?.lat,
     address?.lng,
-    fulfillmentType
+    fulfillmentType,
+    req.user!.role
   );
   if (cartState.items.length === 0 && typeof req.headers['x-guest-id'] === 'string') {
     const guestKey = `guest:${String(req.headers['x-guest-id']).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)}`;
-    cartState = await buildCartResponse(guestKey, address?.lat, address?.lng, fulfillmentType);
+    cartState = await buildCartResponse(
+      guestKey,
+      address?.lat,
+      address?.lng,
+      fulfillmentType,
+      req.user!.role
+    );
   }
 
   if (!cartState.restaurant || cartState.items.length === 0) {
@@ -1492,9 +1850,63 @@ app.post('/api/orders/checkout', requireAuth, async (req: AuthedRequest, res) =>
         }
       : cartState.bill;
 
-  if (isCod && finalPricing.grandTotal > Number(feeSettings.codMaxOrderAmount ?? 1500)) {
-    res.status(400).json({
-      error: `Cash on Delivery is available up to ₹${feeSettings.codMaxOrderAmount ?? 1500}. Please pay via Direct UPI.`,
+  // Determine verified payment mode (Admin ₹0 coupon, server-verified QR session, COD, or optional legacy UTR)
+  const isAdminFreeOrder =
+    req.user!.role === 'SUPER_ADMIN' && finalPricing.grandTotal === 0;
+  const session = paymentRef ? upiSessions.get(paymentRef) : undefined;
+  const hasVerifiedSession = Boolean(
+    session &&
+      session.userId === req.user!.userId &&
+      session.status === 'PAID' &&
+      !session.consumedOrderId &&
+      Math.round(session.amount) === Math.round(finalPricing.grandTotal)
+  );
+
+  let effectivePaymentMethod: 'DIRECT_UPI' | 'COD' | 'ADMIN_COUPON' = paymentMethod;
+  let effectivePaymentStatus: 'PENDING' | 'VERIFICATION_PENDING' | 'PAID' = 'PENDING';
+  let effectiveRef: string | undefined;
+
+  if (isAdminFreeOrder) {
+    effectivePaymentMethod = 'ADMIN_COUPON';
+    effectivePaymentStatus = 'PAID';
+    effectiveRef = `ADMIN-COUPON-${cartState.couponCode || 'FREE'}`;
+  } else if (isCod) {
+    if (!feeSettings.codEnabled) {
+      res.status(400).json({ error: 'Cash on Delivery is currently disabled. Please pay via UPI QR.' });
+      return;
+    }
+    if (finalPricing.grandTotal > Number(feeSettings.codMaxOrderAmount ?? 1500)) {
+      res.status(400).json({
+        error: `Cash on Delivery is available up to ₹${feeSettings.codMaxOrderAmount ?? 1500}. Please pay via UPI QR.`,
+      });
+      return;
+    }
+    effectivePaymentMethod = 'COD';
+    effectivePaymentStatus = 'PENDING';
+  } else if (hasVerifiedSession && session) {
+    effectivePaymentMethod = 'DIRECT_UPI';
+    effectivePaymentStatus = 'PAID';
+    effectiveRef = session.gatewayPaymentId || session.paymentRef;
+  } else if (utr && /^\d{12}$/.test(utr)) {
+    if (!isDirectUpiConfigured()) {
+      res.status(400).json({ error: 'Direct UPI is not configured.' });
+      return;
+    }
+    if (await Store.isUtrUsed(utr)) {
+      res.status(409).json({
+        error: 'This 12-digit UTR reference has already been used on another order.',
+      });
+      return;
+    }
+    effectivePaymentMethod = 'DIRECT_UPI';
+    effectivePaymentStatus = 'VERIFICATION_PENDING';
+    effectiveRef = utr;
+  } else {
+    res.status(402).json({
+      error:
+        paymentMethod === 'ADMIN_COUPON'
+          ? 'Admin free checkout requires the ADMIN100 coupon applied by a Super Admin account.'
+          : 'Waiting for payment confirmation. Please scan the QR code to complete payment before placing your order.',
     });
     return;
   }
@@ -1505,6 +1917,15 @@ app.post('/api/orders/checkout', requireAuth, async (req: AuthedRequest, res) =>
       : `KJ-${Date.now().toString().slice(-6)}-${crypto.randomInt(100, 999)}`;
 
   const deliveryOtp = fulfillmentType === 'DELIVERY' ? String(crypto.randomInt(1000, 9999)) : undefined;
+
+  const statusNote =
+    effectivePaymentMethod === 'ADMIN_COUPON'
+      ? `Admin coupon ${cartState.couponCode || 'ADMIN100'} applied — ₹0 order confirmed automatically.`
+      : effectivePaymentMethod === 'COD'
+      ? `Order placed with Cash on Delivery (₹${finalPricing.grandTotal} payable on handover).`
+      : effectivePaymentStatus === 'PAID'
+      ? `UPI payment automatically verified (Ref: ${effectiveRef}). Order confirmed!`
+      : `UPI payment submitted (Ref: ${effectiveRef}). Awaiting verification.`;
 
   const order = await Store.createOrder({
     orderNumber,
@@ -1522,9 +1943,7 @@ app.post('/api/orders/checkout', requireAuth, async (req: AuthedRequest, res) =>
     statusHistory: [
       {
         status: 'PLACED',
-        note: isCod
-          ? `Order placed with Cash on Delivery (₹${finalPricing.grandTotal} payable on handover).`
-          : `UPI payment submitted (UTR: ${utr}). Awaiting verification from Khao Ji team.`,
+        note: statusNote,
         at: new Date().toISOString(),
       },
     ],
@@ -1562,13 +1981,17 @@ app.post('/api/orders/checkout', requireAuth, async (req: AuthedRequest, res) =>
     scheduledFor,
     couponCode: cartState.couponCode || undefined,
     pricing: finalPricing,
-    paymentMethod,
-    paymentStatus: isCod ? 'PENDING' : 'VERIFICATION_PENDING',
-    utrReference: isCod ? undefined : utr,
+    paymentMethod: effectivePaymentMethod,
+    paymentStatus: effectivePaymentStatus,
+    utrReference: effectiveRef,
     deliveryOtp,
     deliveryOtpHash: deliveryOtp ? hashOtp(deliveryOtp) : undefined,
     etaMinutes: cartState.restaurant.avgPrepTimeMins + (fulfillmentType === 'DELIVERY' ? 12 : 0),
   });
+
+  if (session && hasVerifiedSession) {
+    session.consumedOrderId = order.id;
+  }
 
   if (cartState.couponCode) {
     await Store.incrementCouponUsage(cartState.couponCode);
@@ -1593,20 +2016,31 @@ app.post('/api/orders/checkout', requireAuth, async (req: AuthedRequest, res) =>
 
   await Store.addNotification({
     userId: req.user!.userId,
-    title: `Order ${order.orderNumber} received`,
-    body: isCod
-      ? `Cash on Delivery order confirmed for ₹${order.pricing.grandTotal}.`
-      : `UPI UTR ${utr} submitted for ₹${order.pricing.grandTotal}. Verification pending.`,
+    title: `Order ${order.orderNumber} ${effectivePaymentStatus === 'PAID' ? 'confirmed' : 'received'}`,
+    body:
+      effectivePaymentMethod === 'ADMIN_COUPON'
+        ? `Admin free order confirmed with ${cartState.couponCode || 'ADMIN100'} (₹0).`
+        : effectivePaymentMethod === 'COD'
+        ? `Cash on Delivery order confirmed for ₹${order.pricing.grandTotal}.`
+        : effectivePaymentStatus === 'PAID'
+        ? `UPI payment of ₹${order.pricing.grandTotal} verified automatically.`
+        : `UPI payment submitted for ₹${order.pricing.grandTotal}. Verification pending.`,
     type: 'ORDER',
   });
 
   // Alert restaurant owners and super admins immediately
   await notifyUsersByRole(
     ['SUPER_ADMIN', 'RESTAURANT_OWNER'],
-    isCod ? `New COD Order ${order.orderNumber}` : `New UPI Order ${order.orderNumber}`,
-    isCod
+    effectivePaymentMethod === 'ADMIN_COUPON'
+      ? `Admin Order ${order.orderNumber}`
+      : effectivePaymentMethod === 'COD'
+      ? `New COD Order ${order.orderNumber}`
+      : `New Paid UPI Order ${order.orderNumber}`,
+    effectivePaymentMethod === 'ADMIN_COUPON'
+      ? `${order.restaurantSnapshot.name} · Admin coupon (${cartState.couponCode || 'ADMIN100'}) · ₹0`
+      : effectivePaymentMethod === 'COD'
       ? `${order.restaurantSnapshot.name} · ₹${order.pricing.grandTotal} Cash on Delivery`
-      : `${order.restaurantSnapshot.name} · ₹${order.pricing.grandTotal} · UTR ${utr}`,
+      : `${order.restaurantSnapshot.name} · ₹${order.pricing.grandTotal} · Ref ${effectiveRef}`,
     'PAYMENT',
     { orderId: order.id, orderNumber: order.orderNumber }
   );
@@ -1980,7 +2414,7 @@ app.post('/api/orders/:id/reorder', requireAuth, async (req: AuthedRequest, res)
     });
   }
   await Store.saveCart(cart);
-  res.json(await buildCartResponse(ownerKey));
+  res.json(await buildCartResponse(ownerKey, undefined, undefined, 'DELIVERY', req.user?.role));
 });
 
 app.post('/api/orders/:id/review', requireAuth, async (req: AuthedRequest, res) => {
@@ -2058,16 +2492,31 @@ const safeImageUrlSchema = z
     'Image URL must be an https:// URL or relative path.'
   );
 
+async function canAccessRestaurant(req: AuthedRequest, restaurantId: string): Promise<{ ok: boolean; status?: number; error?: string; rest?: any }> {
+  const rest = await Store.getRestaurantById(restaurantId);
+  if (!rest) return { ok: false, status: 404, error: 'Restaurant not found.' };
+  if (req.user?.role === 'SUPER_ADMIN') return { ok: true, rest };
+  if (rest.ownerUserId && rest.ownerUserId === req.user?.userId) return { ok: true, rest };
+  return { ok: false, status: 403, error: 'You can only manage your own approved restaurant.' };
+}
+
 app.get(
   '/api/restaurant/overview',
   requireAuth,
   requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
-  async (_req: AuthedRequest, res) => {
-    const [restaurants, orders] = await Promise.all([
+  async (req: AuthedRequest, res) => {
+    const [allRestaurants, allOrders] = await Promise.all([
       Store.listRestaurants({}),
       Store.listAllOrders(),
     ]);
-    res.json({ restaurants, orders });
+    if (req.user!.role === 'SUPER_ADMIN') {
+      res.json({ restaurants: allRestaurants, orders: allOrders });
+      return;
+    }
+    const owned = allRestaurants.filter((r) => r.ownerUserId === req.user!.userId);
+    const ownedIds = new Set(owned.map((r) => r.id));
+    const orders = allOrders.filter((o) => ownedIds.has(o.restaurantId));
+    res.json({ restaurants: owned, orders });
   }
 );
 
@@ -2081,11 +2530,12 @@ app.patch(
       res.status(400).json({ error: 'Provide isOpen boolean.' });
       return;
     }
-    const rest = await Store.getRestaurantById(req.params.id);
-    if (!rest) {
-      res.status(404).json({ error: 'Restaurant not found.' });
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok || !access.rest) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
       return;
     }
+    const rest = access.rest;
     if (parsed.data.isOpen && req.user!.role !== 'SUPER_ADMIN' && (!rest.isApproved || rest.isBanned)) {
       res.status(403).json({
         error: rest.isBanned
@@ -2108,26 +2558,34 @@ app.get(
   requireAuth,
   requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
   async (req: AuthedRequest, res) => {
-    const rest = await Store.getRestaurantById(req.params.id);
-    if (!rest) {
-      res.status(404).json({ error: 'Restaurant not found.' });
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok || !access.rest) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
       return;
     }
-    const [orders, reviews, settings, meta] = await Promise.all([
+    const rest = access.rest;
+    const [orders, reviews, settings, meta, menuItems] = await Promise.all([
       Store.listAllOrders(),
       Store.listRestaurantReviews(req.params.id),
       AdminStore.getSettings(),
       OpsStore.getRestaurantMeta(req.params.id),
+      Store.listRestaurantMenuItems(req.params.id),
     ]);
     const commissionPercent =
       typeof rest.commissionPercent === 'number' ? rest.commissionPercent : settings.defaultCommissionPercent;
-    const analytics = await OpsStore.getRestaurantAnalytics(
+    const baseAnalytics = await OpsStore.getRestaurantAnalytics(
       req.params.id,
       orders,
       commissionPercent,
       reviews.map((r) => ({ restaurantRating: r.restaurantRating, comment: r.comment, createdAt: r.createdAt }))
     );
-    res.json({ analytics, meta });
+    const advanced = RestaurantPortalStore.computeAdvancedAnalytics(
+      req.params.id,
+      orders,
+      menuItems.map((m) => ({ id: m.id, name: m.name })),
+      rest.avgPrepTimeMins || 25
+    );
+    res.json({ analytics: { ...baseAnalytics, ...advanced }, meta });
   }
 );
 
@@ -2136,6 +2594,11 @@ app.patch(
   requireAuth,
   requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
   async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
     const parsed = z
       .object({
         avgPrepTimeMins: z.number().int().min(5).max(180).optional(),
@@ -2167,6 +2630,11 @@ app.get(
   requireAuth,
   requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
   async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
     const items = await Store.listRestaurantMenuItems(req.params.id);
     res.json({ items });
   }
@@ -2177,6 +2645,11 @@ app.post(
   requireAuth,
   requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
   async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
     const parsed = z
       .object({
         name: z.string().trim().min(2).max(120),
@@ -2206,6 +2679,16 @@ app.patch(
   requireAuth,
   requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
   async (req: AuthedRequest, res) => {
+    const existingItem = await Store.getMenuItemById(req.params.itemId);
+    if (!existingItem) {
+      res.status(404).json({ error: 'Menu item not found.' });
+      return;
+    }
+    const access = await canAccessRestaurant(req, existingItem.restaurantId);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
     const parsed = z
       .object({
         name: z.string().trim().min(2).max(120).optional(),
@@ -2238,6 +2721,16 @@ app.delete(
   requireAuth,
   requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
   async (req: AuthedRequest, res) => {
+    const existingItem = await Store.getMenuItemById(req.params.itemId);
+    if (!existingItem) {
+      res.status(404).json({ error: 'Menu item not found.' });
+      return;
+    }
+    const access = await canAccessRestaurant(req, existingItem.restaurantId);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
     const ok = await OpsStore.deleteMenuItem(req.params.itemId);
     if (!ok) {
       res.status(404).json({ error: 'Menu item not found.' });
@@ -2273,6 +2766,11 @@ app.post(
       res.status(404).json({ error: 'Order not found.' });
       return;
     }
+    const access = await canAccessRestaurant(req, order.restaurantId);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
     const allowed = RESTAURANT_TRANSITIONS[order.status] || [];
     if (!allowed.includes(parsed.data.status)) {
       res.status(400).json({
@@ -2303,6 +2801,1079 @@ app.post(
   }
 );
 
+// ---------------- RESTAURANT PROFILE & KYC DOCUMENTS ----------------
+app.get(
+  '/api/restaurant/:id/profile',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok || !access.rest) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const [meta] = await Promise.all([OpsStore.getRestaurantMeta(req.params.id)]);
+    const profile = RestaurantPortalStore.getProfile(req.params.id, access.rest);
+    const operating = RestaurantPortalStore.getOperatingConfig(req.params.id, access.rest.avgPrepTimeMins || 25);
+    res.json({
+      restaurant: access.rest,
+      profile,
+      meta,
+      operating,
+      withinOperatingHours: isWithinOperatingHours(operating),
+    });
+  }
+);
+
+app.patch(
+  '/api/restaurant/:id/profile',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const parsed = z
+      .object({
+        name: z.string().trim().min(2).max(120).optional(),
+        description: z.string().trim().max(800).optional(),
+        ownerName: z.string().trim().max(100).optional(),
+        ownerPhone: z.string().trim().max(20).optional(),
+        ownerEmail: z.string().trim().email().or(z.literal('')).optional(),
+        legalBusinessName: z.string().trim().max(150).optional(),
+        restaurantType: z.enum(['QSR', 'Cloud Kitchen', 'Cafe', 'Fine Dining', 'Bakery', 'Street Food']).optional(),
+        logoUrl: safeImageUrlSchema.optional(),
+        coverImage: safeImageUrlSchema.optional(),
+        gallery: z.array(safeImageUrlSchema).max(12).optional(),
+        cuisines: z.array(z.string().trim().min(1).max(40)).max(15).optional(),
+        contactPhone: z.string().trim().max(20).optional(),
+        contactEmail: z.string().trim().email().or(z.literal('')).optional(),
+        serviceArea: z.string().trim().max(120).optional(),
+        address: z
+          .object({
+            line1: z.string().trim().max(200).optional(),
+            landmark: z.string().trim().max(120).optional(),
+            city: z.string().trim().max(80).optional(),
+            state: z.string().trim().max(80).optional(),
+            pincode: z.string().trim().max(10).optional(),
+          })
+          .optional(),
+        coordinates: z
+          .object({
+            lat: z.number().min(-90).max(90),
+            lng: z.number().min(-180).max(180),
+          })
+          .optional(),
+        gstApplicable: z.boolean().optional(),
+        gstNumber: z.string().trim().max(20).optional(),
+        fssaiLicense: z.string().trim().max(20).optional(),
+        panNumber: z.string().trim().max(15).optional(),
+        bankAccountHolder: z.string().trim().max(100).optional(),
+        bankAccountNumber: z.string().trim().max(30).optional(),
+        bankIfsc: z.string().trim().max(15).optional(),
+        bankName: z.string().trim().max(80).optional(),
+        termsAccepted: z.boolean().optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid profile update.' });
+      return;
+    }
+    const { address, ...restPatch } = parsed.data;
+    const updated = RestaurantPortalStore.updateProfile(req.params.id, {
+      ...restPatch,
+      ...(address ? { address: address as any } : {}),
+    });
+    res.json({ profile: updated });
+  }
+);
+
+app.post(
+  '/api/restaurant/:id/documents',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const parsed = z
+      .object({
+        docKey: z.enum(['FSSAI', 'GST', 'PAN', 'BANK_PROOF', 'OWNERSHIP_PROOF']),
+        fileName: z.string().trim().max(140).optional(),
+        url: z.string().trim().max(600000).optional(),
+        referenceNumber: z.string().trim().max(40).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid document submission.' });
+      return;
+    }
+    const profile = RestaurantPortalStore.upsertDocument(req.params.id, parsed.data.docKey, {
+      fileName: parsed.data.fileName,
+      url: parsed.data.url,
+      referenceNumber: parsed.data.referenceNumber,
+    });
+    res.json({ profile });
+  }
+);
+
+// ---------------- OPERATING HOURS & SCHEDULE ----------------
+app.get(
+  '/api/restaurant/:id/operating-hours',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok || !access.rest) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const operating = RestaurantPortalStore.getOperatingConfig(req.params.id, access.rest.avgPrepTimeMins || 25);
+    res.json({ operating, withinOperatingHours: isWithinOperatingHours(operating) });
+  }
+);
+
+app.patch(
+  '/api/restaurant/:id/operating-hours',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const daySchema = z.object({
+      day: z.enum(['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']),
+      isOff: z.boolean(),
+      openTime: z.string().regex(/^\d{2}:\d{2}$/),
+      closeTime: z.string().regex(/^\d{2}:\d{2}$/),
+      lunchOpen: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+      lunchClose: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+      dinnerOpen: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+      dinnerClose: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+      useSplitShift: z.boolean(),
+    });
+    const parsed = z
+      .object({
+        schedule: z.array(daySchema).length(7).optional(),
+        autoCloseOutsideHours: z.boolean().optional(),
+        acceptScheduledOrders: z.boolean().optional(),
+        isPaused: z.boolean().optional(),
+        pauseReason: z.string().trim().max(200).optional(),
+        pauseUntil: z.string().trim().max(40).optional(),
+        holidayDates: z.array(z.string().trim().max(20)).max(60).optional(),
+        festiveTimings: z
+          .array(
+            z.object({
+              id: z.string().max(60),
+              date: z.string().max(20),
+              label: z.string().max(80),
+              openTime: z.string().max(10),
+              closeTime: z.string().max(10),
+              isClosed: z.boolean(),
+            })
+          )
+          .max(40)
+          .optional(),
+        estimatedPrepTimeMins: z.number().int().min(5).max(180).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid operating hours.' });
+      return;
+    }
+    const operating = RestaurantPortalStore.updateOperatingConfig(req.params.id, parsed.data);
+    res.json({ operating, withinOperatingHours: isWithinOperatingHours(operating) });
+  }
+);
+
+// ---------------- MENU CATEGORIES ----------------
+app.get(
+  '/api/restaurant/:id/categories',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const items = await Store.listRestaurantMenuItems(req.params.id);
+    const categories = RestaurantPortalStore.listCategories(
+      req.params.id,
+      items.map((i) => i.categoryName).filter(Boolean)
+    );
+    res.json({ categories });
+  }
+);
+
+app.post(
+  '/api/restaurant/:id/categories',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const parsed = z
+      .object({
+        name: z.string().trim().min(2).max(60),
+        description: z.string().trim().max(240).optional(),
+        imageUrl: safeImageUrlSchema.optional(),
+        isActive: z.boolean().optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid category.' });
+      return;
+    }
+    try {
+      const category = RestaurantPortalStore.createCategory(req.params.id, parsed.data);
+      res.status(201).json({ category });
+    } catch (err) {
+      res.status(409).json({ error: err instanceof Error ? err.message : 'Category exists.' });
+    }
+  }
+);
+
+app.patch(
+  '/api/restaurant/:id/categories/:catId',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const parsed = z
+      .object({
+        name: z.string().trim().min(2).max(60).optional(),
+        description: z.string().trim().max(240).optional(),
+        imageUrl: safeImageUrlSchema.optional(),
+        isActive: z.boolean().optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid category update.' });
+      return;
+    }
+    const category = RestaurantPortalStore.updateCategory(req.params.id, req.params.catId, parsed.data);
+    if (!category) {
+      res.status(404).json({ error: 'Category not found.' });
+      return;
+    }
+    res.json({ category });
+  }
+);
+
+app.delete(
+  '/api/restaurant/:id/categories/:catId',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const ok = RestaurantPortalStore.deleteCategory(req.params.id, req.params.catId);
+    if (!ok) {
+      res.status(404).json({ error: 'Category not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  }
+);
+
+app.post(
+  '/api/restaurant/:id/categories/reorder',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const parsed = z.object({ orderedIds: z.array(z.string()).max(100) }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide orderedIds array.' });
+      return;
+    }
+    const categories = RestaurantPortalStore.reorderCategories(req.params.id, parsed.data.orderedIds);
+    res.json({ categories });
+  }
+);
+
+// ---------------- EXTENDED MENU ITEMS, CUSTOMIZATIONS & BULK OPS ----------------
+app.get(
+  '/api/restaurant/:id/menu-extended',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const items = await Store.listRestaurantMenuItems(req.params.id);
+    const extMap = RestaurantPortalStore.getAllItemExts();
+    const enriched = items.map((item) => ({
+      ...item,
+      ext: extMap[item.id] || RestaurantPortalStore.getItemExt(item.id),
+    }));
+    res.json({ items: enriched });
+  }
+);
+
+app.patch(
+  '/api/restaurant/menu/:itemId/extended',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const existingItem = await Store.getMenuItemById(req.params.itemId);
+    if (!existingItem) {
+      res.status(404).json({ error: 'Menu item not found.' });
+      return;
+    }
+    const access = await canAccessRestaurant(req, existingItem.restaurantId);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const parsed = z
+      .object({
+        discountedPrice: z.number().min(0).max(50000).optional(),
+        isRecommended: z.boolean().optional(),
+        taxPercent: z.number().min(0).max(28).optional(),
+        packagingCharge: z.number().min(0).max(200).optional(),
+        servingSize: z.string().trim().max(60).optional(),
+        portionInfo: z.string().trim().max(80).optional(),
+        ingredients: z.string().trim().max(400).optional(),
+        allergens: z.string().trim().max(240).optional(),
+        nutrition: z
+          .object({
+            calories: z.number().min(0).max(10000).optional(),
+            protein: z.string().max(30).optional(),
+            carbs: z.string().max(30).optional(),
+            fat: z.string().max(30).optional(),
+          })
+          .optional(),
+        tags: z.array(z.string().trim().max(30)).max(12).optional(),
+        station: z.enum(['TANDOOR', 'CURRY', 'BIRYANI', 'CHINESE', 'BEVERAGE', 'DESSERT', 'PACKING']).optional(),
+        stockQty: z.number().int().min(0).max(100000).nullable().optional(),
+        lowStockThreshold: z.number().int().min(0).max(1000).optional(),
+        tempDisabledUntil: z.string().max(40).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid extended item data.' });
+      return;
+    }
+    const prev = RestaurantPortalStore.getItemExt(req.params.itemId);
+    const ext = RestaurantPortalStore.setItemExt(req.params.itemId, parsed.data);
+    if (typeof parsed.data.stockQty === 'number' && parsed.data.stockQty !== prev.stockQty) {
+      RestaurantPortalStore.addStockLog(
+        existingItem.restaurantId,
+        'ITEM',
+        existingItem.id,
+        existingItem.name,
+        parsed.data.stockQty - (prev.stockQty ?? 0),
+        parsed.data.stockQty === 0 ? 'Out of stock (auto-disabled)' : 'Stock updated',
+        req.user?.name || 'owner'
+      );
+      if (parsed.data.stockQty === 0) {
+        await OpsStore.updateMenuItem(existingItem.id, { isAvailable: false });
+      }
+    }
+    res.json({ ext });
+  }
+);
+
+app.patch(
+  '/api/restaurant/menu/:itemId/customizations',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const existingItem = await Store.getMenuItemById(req.params.itemId);
+    if (!existingItem) {
+      res.status(404).json({ error: 'Menu item not found.' });
+      return;
+    }
+    const access = await canAccessRestaurant(req, existingItem.restaurantId);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const parsed = z
+      .object({
+        customizations: z
+          .array(
+            z.object({
+              id: z.string().max(60),
+              name: z.string().trim().min(1).max(80),
+              type: z.enum(['SINGLE', 'MULTI']),
+              isRequired: z.boolean(),
+              minSelect: z.number().int().min(0).max(20).optional(),
+              maxSelect: z.number().int().min(1).max(20),
+              options: z
+                .array(
+                  z.object({
+                    label: z.string().trim().min(1).max(80),
+                    priceDelta: z.number().min(0).max(5000),
+                    isVeg: z.boolean().default(true),
+                    isEnabled: z.boolean().optional(),
+                  })
+                )
+                .max(30),
+            })
+          )
+          .max(20),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid customization groups.' });
+      return;
+    }
+    RestaurantPortalStore.updateItemCustomizations(req.params.itemId, parsed.data.customizations);
+    res.json({ ok: true, customizations: parsed.data.customizations });
+  }
+);
+
+app.post(
+  '/api/restaurant/:id/menu/bulk',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const parsed = z
+      .object({
+        action: z.enum(['AVAILABILITY', 'CATEGORY', 'PRICE_PERCENT', 'PRICE_FLAT', 'DUPLICATE', 'IMPORT']),
+        itemIds: z.array(z.string()).max(200).optional(),
+        isAvailable: z.boolean().optional(),
+        categoryName: z.string().trim().min(2).max(60).optional(),
+        amount: z.number().min(-90).max(5000).optional(),
+        rows: z
+          .array(
+            z.object({
+              name: z.string().trim().min(2).max(120),
+              categoryName: z.string().trim().min(2).max(60).default('Main Course'),
+              price: z.number().min(1).max(50000),
+              isVeg: z.boolean().default(true),
+              description: z.string().trim().max(400).default(''),
+              spiceLevel: z.enum(['Mild', 'Medium', 'Spicy', 'None']).default('Medium'),
+              prepTimeMins: z.number().int().min(5).max(120).default(20),
+            })
+          )
+          .max(100)
+          .optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid bulk operation.' });
+      return;
+    }
+    const { action, itemIds = [], isAvailable, categoryName, amount = 0, rows = [] } = parsed.data;
+    let affected = 0;
+
+    if (action === 'IMPORT') {
+      for (const row of rows) {
+        await Store.createMenuItem({
+          restaurantId: req.params.id,
+          name: row.name,
+          categoryName: row.categoryName,
+          description: row.description,
+          imageUrl: '',
+          price: Math.round(row.price),
+          isVeg: row.isVeg,
+          spiceLevel: row.spiceLevel,
+          prepTimeMins: row.prepTimeMins,
+        });
+        affected += 1;
+      }
+      res.json({ ok: true, affected });
+      return;
+    }
+
+    const myItems = await Store.listRestaurantMenuItems(req.params.id);
+    const allowedSet = new Set(myItems.map((i) => i.id));
+    const targetItems = myItems.filter((i) => itemIds.includes(i.id) && allowedSet.has(i.id));
+
+    for (const item of targetItems) {
+      if (action === 'AVAILABILITY' && typeof isAvailable === 'boolean') {
+        await OpsStore.updateMenuItem(item.id, { isAvailable });
+        affected += 1;
+      } else if (action === 'CATEGORY' && categoryName) {
+        await OpsStore.updateMenuItem(item.id, { categoryName });
+        affected += 1;
+      } else if (action === 'PRICE_PERCENT') {
+        const nextPrice = Math.max(1, Math.round(item.price * (1 + amount / 100)));
+        await OpsStore.updateMenuItem(item.id, { price: nextPrice });
+        affected += 1;
+      } else if (action === 'PRICE_FLAT') {
+        const nextPrice = Math.max(1, Math.round(item.price + amount));
+        await OpsStore.updateMenuItem(item.id, { price: nextPrice });
+        affected += 1;
+      } else if (action === 'DUPLICATE') {
+        await Store.createMenuItem({
+          restaurantId: req.params.id,
+          name: `${item.name} (Copy)`,
+          categoryName: item.categoryName || 'Main Course',
+          description: item.description || '',
+          imageUrl: item.imageUrl || '',
+          price: item.price,
+          isVeg: item.isVeg,
+          spiceLevel: item.spiceLevel || 'Medium',
+          prepTimeMins: item.prepTimeMins || 20,
+        });
+        affected += 1;
+      }
+    }
+    res.json({ ok: true, affected });
+  }
+);
+
+// ---------------- INVENTORY, INGREDIENTS & STOCK LOGS ----------------
+app.get(
+  '/api/restaurant/:id/inventory',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const items = await Store.listRestaurantMenuItems(req.params.id);
+    const ingredients = RestaurantPortalStore.listIngredients(req.params.id);
+    const logs = RestaurantPortalStore.listStockLogs(req.params.id);
+    const lowStockItems = items
+      .map((item) => ({ item, ext: RestaurantPortalStore.getItemExt(item.id) }))
+      .filter(({ ext }) => ext.stockQty !== null && ext.stockQty <= ext.lowStockThreshold)
+      .map(({ item, ext }) => ({ id: item.id, name: item.name, stockQty: ext.stockQty, threshold: ext.lowStockThreshold }));
+    const lowStockIngredients = ingredients.filter((i) => i.currentStock <= i.minStock);
+    res.json({ ingredients, logs, lowStockItems, lowStockIngredients });
+  }
+);
+
+app.post(
+  '/api/restaurant/:id/ingredients',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const parsed = z
+      .object({
+        name: z.string().trim().min(2).max(80),
+        unit: z.string().trim().min(1).max(20).default('kg'),
+        currentStock: z.number().min(0).max(100000),
+        minStock: z.number().min(0).max(100000).default(2),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid ingredient.' });
+      return;
+    }
+    const ingredient = RestaurantPortalStore.createIngredient(req.params.id, parsed.data);
+    res.status(201).json({ ingredient });
+  }
+);
+
+app.post(
+  '/api/restaurant/:id/ingredients/:ingId/adjust',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const parsed = z
+      .object({
+        action: z.enum(['RESTOCK', 'CONSUME', 'WASTAGE', 'SET']),
+        qty: z.number().min(0).max(100000),
+        reason: z.string().trim().max(160).default(''),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid stock adjustment.' });
+      return;
+    }
+    const updated = RestaurantPortalStore.adjustIngredient(
+      req.params.id,
+      req.params.ingId,
+      parsed.data.action,
+      parsed.data.qty,
+      parsed.data.reason,
+      req.user?.name || 'owner'
+    );
+    if (!updated) {
+      res.status(404).json({ error: 'Ingredient not found.' });
+      return;
+    }
+    res.json({ ingredient: updated });
+  }
+);
+
+app.delete(
+  '/api/restaurant/:id/ingredients/:ingId',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const ok = RestaurantPortalStore.deleteIngredient(req.params.id, req.params.ingId);
+    if (!ok) {
+      res.status(404).json({ error: 'Ingredient not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  }
+);
+
+// ---------------- KDS, ORDER META & DELIVERY PARTNER COORDINATION ----------------
+app.get(
+  '/api/restaurant/:id/kds',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok || !access.rest) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const allOrders = await Store.listAllOrders();
+    const myOrders = allOrders.filter((o) => o.restaurantId === req.params.id);
+    const metaMap = RestaurantPortalStore.getKdsMetaMap(myOrders.map((o) => o.id));
+    const staff = RestaurantPortalStore.listKitchenStaff(req.params.id);
+    const extMap = RestaurantPortalStore.getAllItemExts();
+    const itemStations: Record<string, string> = {};
+    for (const [k, v] of Object.entries(extMap)) itemStations[k] = v.station;
+    res.json({ orders: myOrders, metaMap, staff, itemStations });
+  }
+);
+
+app.patch(
+  '/api/restaurant/orders/:orderId/kds',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const order = await Store.getOrderById(req.params.orderId);
+    if (!order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    const access = await canAccessRestaurant(req, order.restaurantId);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const parsed = z
+      .object({
+        priority: z.boolean().optional(),
+        estimatedPrepMins: z.number().int().min(5).max(180).optional(),
+        assignedStaff: z.string().trim().max(80).optional(),
+        sentToKitchen: z.boolean().optional(),
+        confirmHandover: z.boolean().optional(),
+        itemPreparedMap: z.record(z.string(), z.boolean()).optional(),
+        reportDeliveryDelay: z.boolean().optional(),
+        reportMissingRider: z.boolean().optional(),
+        deliveryIssueNote: z.string().trim().max(300).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid kitchen update.' });
+      return;
+    }
+    const meta = RestaurantPortalStore.updateKdsMeta(order.id, {
+      ...(parsed.data.priority !== undefined ? { priority: parsed.data.priority } : {}),
+      ...(parsed.data.estimatedPrepMins !== undefined ? { estimatedPrepMins: parsed.data.estimatedPrepMins } : {}),
+      ...(parsed.data.assignedStaff !== undefined ? { assignedStaff: parsed.data.assignedStaff } : {}),
+      ...(parsed.data.itemPreparedMap ? { itemPreparedMap: parsed.data.itemPreparedMap } : {}),
+      ...(parsed.data.sentToKitchen ? { sentToKitchenAt: new Date().toISOString() } : {}),
+      ...(parsed.data.confirmHandover ? { handedOverAt: new Date().toISOString() } : {}),
+      ...(parsed.data.reportDeliveryDelay ? { deliveryDelayReported: true } : {}),
+      ...(parsed.data.reportMissingRider ? { missingRiderReported: true } : {}),
+      ...(parsed.data.deliveryIssueNote !== undefined ? { deliveryIssueNote: parsed.data.deliveryIssueNote } : {}),
+    });
+
+    if (parsed.data.reportDeliveryDelay || parsed.data.reportMissingRider) {
+      await AdminStore.createTicket({
+        userId: req.user!.userId,
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        reporterRole: 'RESTAURANT',
+        reporterName: order.restaurantSnapshot.name,
+        reporterContact: order.restaurantSnapshot.phone,
+        category: 'DELIVERY_DELAY',
+        subject: parsed.data.reportMissingRider
+          ? `Missing rider for ${order.orderNumber}`
+          : `Delivery partner delay on ${order.orderNumber}`,
+        description: parsed.data.deliveryIssueNote || 'Escalated from Restaurant Dashboard.',
+      });
+    }
+    res.json({ meta });
+  }
+);
+
+app.put(
+  '/api/restaurant/:id/kitchen-staff',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const parsed = z.object({ staff: z.array(z.string().trim().min(1).max(60)).max(30) }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide staff array.' });
+      return;
+    }
+    const staff = RestaurantPortalStore.setKitchenStaff(req.params.id, parsed.data.staff);
+    res.json({ staff });
+  }
+);
+
+app.post(
+  '/api/restaurant/orders/:orderId/support',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const order = await Store.getOrderById(req.params.orderId);
+    if (!order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    const access = await canAccessRestaurant(req, order.restaurantId);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const parsed = z
+      .object({
+        subject: z.string().trim().min(3).max(120),
+        description: z.string().trim().min(5).max(800),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Enter subject and description.' });
+      return;
+    }
+    const ticket = await AdminStore.createTicket({
+      userId: req.user!.userId,
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      reporterRole: 'RESTAURANT',
+      reporterName: order.restaurantSnapshot.name,
+      reporterContact: order.restaurantSnapshot.phone,
+      category: 'ORDER_ISSUE',
+      subject: parsed.data.subject,
+      description: parsed.data.description,
+    });
+    res.status(201).json({ ticket });
+  }
+);
+
+// ---------------- RESTAURANT OFFERS & DISCOUNTS ----------------
+app.get(
+  '/api/restaurant/:id/offers',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    res.json({ offers: RestaurantPortalStore.listOffers(req.params.id) });
+  }
+);
+
+app.post(
+  '/api/restaurant/:id/offers',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const parsed = z
+      .object({
+        code: z.string().trim().min(3).max(24),
+        title: z.string().trim().min(2).max(100),
+        description: z.string().trim().max(300).default(''),
+        offerType: z.enum([
+          'PERCENTAGE',
+          'FLAT',
+          'BOGO',
+          'ITEM_DISCOUNT',
+          'CATEGORY_DISCOUNT',
+          'COMBO',
+          'FREE_ITEM',
+          'TIME_BASED',
+          'FIRST_ORDER',
+          'REPEAT_CUSTOMER',
+        ]),
+        discountValue: z.number().min(0).max(5000),
+        minOrderAmount: z.number().min(0).max(50000).default(0),
+        maxDiscountAmount: z.number().min(0).max(50000).default(0),
+        targetItemName: z.string().trim().max(120).optional(),
+        targetCategory: z.string().trim().max(60).optional(),
+        freeItemName: z.string().trim().max(120).optional(),
+        timeWindow: z.string().trim().max(40).optional(),
+        startDate: z.string().trim().max(20),
+        endDate: z.string().trim().max(20),
+        usageLimit: z.number().int().min(0).max(1000000).default(0),
+        isActive: z.boolean().default(true),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid offer details.' });
+      return;
+    }
+    const offer = RestaurantPortalStore.createOffer(req.params.id, parsed.data);
+    res.status(201).json({ offer });
+  }
+);
+
+app.patch(
+  '/api/restaurant/:id/offers/:offerId',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const parsed = z
+      .object({
+        title: z.string().trim().min(2).max(100).optional(),
+        isActive: z.boolean().optional(),
+        usageLimit: z.number().int().min(0).max(1000000).optional(),
+        endDate: z.string().trim().max(20).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid offer update.' });
+      return;
+    }
+    const offer = RestaurantPortalStore.updateOffer(req.params.id, req.params.offerId, parsed.data);
+    if (!offer) {
+      res.status(404).json({ error: 'Offer not found.' });
+      return;
+    }
+    res.json({ offer });
+  }
+);
+
+app.delete(
+  '/api/restaurant/:id/offers/:offerId',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const ok = RestaurantPortalStore.deleteOffer(req.params.id, req.params.offerId);
+    if (!ok) {
+      res.status(404).json({ error: 'Offer not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  }
+);
+
+// ---------------- MARKETING CAMPAIGNS & VISIBILITY ----------------
+app.get(
+  '/api/restaurant/:id/marketing',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const allOrders = await Store.listAllOrders();
+    const myOrders = allOrders.filter(
+      (o) => o.restaurantId === req.params.id && !['CANCELLED', 'REJECTED'].includes(o.status)
+    );
+    const campaigns = RestaurantPortalStore.listCampaigns(req.params.id);
+    const funnel = RestaurantPortalStore.getFunnelMetrics(req.params.id, myOrders.length);
+    res.json({ campaigns, funnel });
+  }
+);
+
+app.post(
+  '/api/restaurant/:id/marketing/campaigns',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const parsed = z
+      .object({
+        type: z.enum([
+          'SPONSORED_LISTING',
+          'FEATURED_RESTAURANT',
+          'PROMO_BANNER',
+          'SPECIAL_MENU',
+          'BESTSELLER_PROMO',
+          'DISCOUNT_CAMPAIGN',
+        ]),
+        title: z.string().trim().min(2).max(100),
+        budget: z.number().min(0).max(500000),
+        startDate: z.string().trim().max(20),
+        endDate: z.string().trim().max(20),
+        bannerText: z.string().trim().max(160).default(''),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid campaign details.' });
+      return;
+    }
+    const campaign = RestaurantPortalStore.createCampaign(req.params.id, parsed.data);
+    res.status(201).json({ campaign });
+  }
+);
+
+app.patch(
+  '/api/restaurant/:id/marketing/campaigns/:cmpId',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const parsed = z
+      .object({
+        status: z.enum(['REQUESTED', 'ACTIVE', 'PAUSED', 'ENDED']),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid campaign status.' });
+      return;
+    }
+    if (parsed.data.status === 'ACTIVE' && req.user!.role !== 'SUPER_ADMIN') {
+      res.status(403).json({ error: 'Only Super Admin can activate paid promotional campaigns.' });
+      return;
+    }
+    const campaign = RestaurantPortalStore.updateCampaignStatus(req.params.id, req.params.cmpId, parsed.data.status);
+    if (!campaign) {
+      res.status(404).json({ error: 'Campaign not found.' });
+      return;
+    }
+    res.json({ campaign });
+  }
+);
+
+// ---------------- CUSTOMER REVIEWS (REPLIES & REPORTS) ----------------
+app.get(
+  '/api/restaurant/:id/reviews',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const reviews = await Store.listRestaurantReviews(req.params.id);
+    const enriched = reviews.map((r) => {
+      const meta = RestaurantPortalStore.getReviewMeta(r.id);
+      return {
+        ...r,
+        ownerReply: meta?.ownerReply || '',
+        repliedAt: meta?.repliedAt || '',
+        reported: Boolean(meta?.reported),
+        reportReason: meta?.reportReason || '',
+      };
+    });
+    res.json({ reviews: enriched });
+  }
+);
+
+app.post(
+  '/api/restaurant/:id/reviews/:reviewId/reply',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const parsed = z.object({ reply: z.string().trim().min(2).max(500) }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Reply must be at least 2 characters.' });
+      return;
+    }
+    const meta = RestaurantPortalStore.replyToReview(req.params.reviewId, parsed.data.reply, req.user?.name || 'Restaurant');
+    res.json({ meta });
+  }
+);
+
+app.post(
+  '/api/restaurant/:id/reviews/:reviewId/report',
+  requireAuth,
+  requireRole(['RESTAURANT_OWNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const access = await canAccessRestaurant(req, req.params.id);
+    if (!access.ok || !access.rest) {
+      res.status(access.status || 403).json({ error: access.error || 'Forbidden' });
+      return;
+    }
+    const parsed = z.object({ reason: z.string().trim().min(5).max(300) }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide a clear reason for reporting this review.' });
+      return;
+    }
+    const meta = RestaurantPortalStore.reportReview(req.params.reviewId, parsed.data.reason);
+    await AdminStore.createTicket({
+      userId: req.user!.userId,
+      reporterRole: 'RESTAURANT',
+      reporterName: access.rest.name,
+      reporterContact: access.rest.contactPhone,
+      category: 'APP_ISSUE',
+      subject: `Reported review on ${access.rest.name}`,
+      description: `Review ID: ${req.params.reviewId} — ${parsed.data.reason}`,
+    });
+    res.json({ meta });
+  }
+);
+
 // =========================================================================
 // DELIVERY PARTNER PORTAL (PHASE 3)
 // =========================================================================
@@ -2311,61 +3882,120 @@ app.get(
   requireAuth,
   requireRole(['DELIVERY_PARTNER', 'SUPER_ADMIN']),
   async (req: AuthedRequest, res) => {
-    const [online, allOrders, ext, settings] = await Promise.all([
+    const [online, allOrders, ext, settings, actor] = await Promise.all([
       Store.isPartnerOnline(req.user!.userId),
       Store.listAllOrders(),
       OpsStore.getDeliveryExt(req.user!.userId),
       AdminStore.getSettings(),
+      Store.findUserById(req.user!.userId),
     ]);
+    const portalProfile = DeliveryPortalStore.getProfile(req.user!.userId, ext);
+    const effectiveMode = online
+      ? portalProfile.availabilityMode === 'PAUSED'
+        ? 'PAUSED'
+        : 'ONLINE'
+      : 'OFFLINE';
+
     const rejectedIds = new Set(OpsStore.getPartnerRejectedOrderIds(req.user!.userId));
-    const available = allOrders.filter(
-      (o) => o.fulfillmentType === 'DELIVERY' && o.status === 'READY' && !o.deliveryPartnerUserId && !rejectedIds.has(o.id)
-    );
-    const active = allOrders.filter(
-      (o) =>
-        ['PARTNER_ASSIGNED', 'PICKED_UP', 'ON_THE_WAY'].includes(o.status) &&
-        (req.user!.role === 'SUPER_ADMIN' || !o.deliveryPartnerUserId || o.deliveryPartnerUserId === req.user!.userId)
-    );
+    const available =
+      effectiveMode === 'ONLINE' && !actor?.isSuspended
+        ? allOrders
+            .filter(
+              (o) =>
+                o.fulfillmentType === 'DELIVERY' &&
+                o.status === 'READY' &&
+                !o.deliveryPartnerUserId &&
+                !rejectedIds.has(o.id)
+            )
+            .map((o) => ({
+              ...o,
+              distanceKm: haversineKm(
+                o.restaurantSnapshot?.location?.coordinates,
+                o.addressSnapshot?.location?.coordinates
+              ),
+              estimatedPayout: DeliveryPortalStore.computeOrderPayout(
+                o,
+                Number(settings.deliveryPartnerPayoutMin || 25)
+              ),
+            }))
+        : [];
+    const active = allOrders
+      .filter(
+        (o) =>
+          ['PARTNER_ASSIGNED', 'PICKED_UP', 'ON_THE_WAY'].includes(o.status) &&
+          (req.user!.role === 'SUPER_ADMIN' || !o.deliveryPartnerUserId || o.deliveryPartnerUserId === req.user!.userId)
+      )
+      .map((o) => ({
+        ...o,
+        checkpoint: DeliveryPortalStore.getCheckpoint(o.id),
+        distanceKm: haversineKm(
+          o.restaurantSnapshot?.location?.coordinates,
+          o.addressSnapshot?.location?.coordinates
+        ),
+        estimatedPayout: DeliveryPortalStore.computeOrderPayout(
+          o,
+          Number(settings.deliveryPartnerPayoutMin || 25)
+        ),
+      }));
     const completed = allOrders.filter(
       (o) =>
         o.status === 'DELIVERED' &&
         (req.user!.role === 'SUPER_ADMIN' || !o.deliveryPartnerUserId || o.deliveryPartnerUserId === req.user!.userId)
     );
+    const cancelled = allOrders.filter(
+      (o) =>
+        o.status === 'CANCELLED' &&
+        o.deliveryPartnerUserId === req.user!.userId
+    );
 
-    const minPayout = Number(settings.deliveryPartnerPayoutMin || 30);
-    const payoutOf = (o: any) => Math.max(minPayout, Math.round(Number(o.pricing?.deliveryFee || 0)));
+    const minPayout = Number(settings.deliveryPartnerPayoutMin || 25);
+    const earnings = DeliveryPortalStore.computeEarningsSummary(
+      req.user!.userId,
+      completed,
+      ext,
+      minPayout
+    );
+    const batchSequence = DeliveryPortalStore.optimizeBatchSequence(active);
+    const rules = DeliveryPortalStore.getRules();
+    const { incentives, badges } = DeliveryPortalStore.computeIncentivesAndBadges(completed);
     const now = new Date();
     const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-    const weekStart = todayStart - 6 * 86_400_000;
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-
-    const totalEarnings = completed.reduce((s, o) => s + payoutOf(o), 0) + ext.incentivesBalance - ext.penaltiesBalance;
-    const todayEarnings = completed
-      .filter((o) => new Date(o.updatedAt || o.createdAt).getTime() >= todayStart)
-      .reduce((s, o) => s + payoutOf(o), 0);
-    const weekEarnings = completed
-      .filter((o) => new Date(o.updatedAt || o.createdAt).getTime() >= weekStart)
-      .reduce((s, o) => s + payoutOf(o), 0);
-    const monthEarnings = completed
-      .filter((o) => new Date(o.updatedAt || o.createdAt).getTime() >= monthStart)
-      .reduce((s, o) => s + payoutOf(o), 0);
-    const codCollected = completed
-      .filter((o) => o.paymentMethod === 'COD')
-      .reduce((s, o) => s + Number(o.pricing?.grandTotal || 0), 0);
+    const todayCompletedCount = completed.filter(
+      (o) => new Date(o.updatedAt || o.createdAt).getTime() >= todayStart
+    ).length;
+    const todayCancelledCount = cancelled.filter(
+      (o) => new Date(o.updatedAt || o.createdAt).getTime() >= todayStart
+    ).length;
+    const workingMinsLive =
+      portalProfile.workingHoursTodayMins +
+      (portalProfile.onlineSinceMs ? Math.max(0, Math.round((Date.now() - portalProfile.onlineSinceMs) / 60000)) : 0);
 
     res.json({
       online,
+      availabilityMode: effectiveMode,
+      isSuspended: Boolean(actor?.isSuspended),
       available,
       active,
       completed,
-      totalEarnings: Math.round(totalEarnings),
-      todayEarnings: Math.round(todayEarnings),
-      weekEarnings: Math.round(weekEarnings),
-      monthEarnings: Math.round(monthEarnings),
-      incentives: ext.incentivesBalance,
-      penalties: ext.penaltiesBalance,
-      codCollected: Math.round(codCollected),
+      cancelled,
+      batchSequence,
+      todayCompletedCount,
+      todayCancelledCount,
+      workingHoursTodayMins: workingMinsLive,
+      totalEarnings: earnings.lifetime,
+      todayEarnings: earnings.today,
+      weekEarnings: earnings.weekly,
+      monthEarnings: earnings.monthly,
+      incentives: earnings.bonuses,
+      penalties: earnings.penalties,
+      codCollected: earnings.codCollected,
+      pendingPayments: earnings.walletPending,
+      earningsSummary: earnings,
+      rules,
+      incentiveProgress: incentives.slice(0, 4),
+      badges,
       profile: ext,
+      extendedProfile: portalProfile,
     });
   }
 );
@@ -2465,6 +4095,13 @@ app.post(
       updated,
       `Partner assigned for ${order.orderNumber}`,
       `${req.user!.name} is heading to the kitchen.`
+    );
+    await notifyUsersByRole(
+      ['RESTAURANT_OWNER', 'SUPER_ADMIN'],
+      `Rider Assigned: ${order.orderNumber}`,
+      `${req.user!.name} accepted pickup for ${order.restaurantSnapshot.name}.`,
+      'ORDER',
+      { orderId: order.id, orderNumber: order.orderNumber }
     );
     res.json({ order: updated });
   }
@@ -2636,6 +4273,15 @@ app.post(
       `Order ${order.orderNumber}: ${parsed.data.status.replace(/_/g, ' ')}`,
       noteMap[parsed.data.status]
     );
+    if (parsed.data.status === 'PICKED_UP' || parsed.data.status === 'DELIVERED') {
+      await notifyUsersByRole(
+        ['RESTAURANT_OWNER', 'SUPER_ADMIN'],
+        `Order ${order.orderNumber}: ${parsed.data.status.replace(/_/g, ' ')}`,
+        `${req.user!.name} marked ${order.orderNumber} (${order.restaurantSnapshot.name}) as ${parsed.data.status.replace(/_/g, ' ').toLowerCase()}.`,
+        'ORDER',
+        { orderId: order.id, orderNumber: order.orderNumber }
+      );
+    }
     res.json({ order: updated });
   }
 );
@@ -2677,9 +4323,693 @@ app.post(
       parsed.data.lat,
       parsed.data.lng
     );
+    DeliveryPortalStore.recordPartnerLocation(req.user!.userId, parsed.data.lat, parsed.data.lng);
     res.json({ ok: true, lat: parsed.data.lat, lng: parsed.data.lng });
   }
 );
+
+// ---------------- EXTENDED DELIVERY PARTNER PORTAL ROUTES ----------------
+app.patch(
+  '/api/delivery/availability/mode',
+  requireAuth,
+  requireRole(['DELIVERY_PARTNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        mode: z.enum(['ONLINE', 'PAUSED', 'OFFLINE']),
+        preferredStartTime: z.string().trim().max(10).optional(),
+        preferredEndTime: z.string().trim().max(10).optional(),
+        preferredZones: z.array(z.string().trim().min(1).max(80)).max(12).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide a valid availability mode (ONLINE, PAUSED, OFFLINE).' });
+      return;
+    }
+    if (parsed.data.mode !== 'OFFLINE' && req.user!.role !== 'SUPER_ADMIN') {
+      const actor = await Store.findUserById(req.user!.userId);
+      if (actor?.isSuspended) {
+        res.status(403).json({ error: 'Account is suspended. Contact support to reactivate.' });
+        return;
+      }
+    }
+    const online = parsed.data.mode === 'ONLINE' || parsed.data.mode === 'PAUSED';
+    await Store.setPartnerOnline(req.user!.userId, online);
+    const profile = DeliveryPortalStore.setAvailability(req.user!.userId, parsed.data.mode, {
+      preferredStartTime: parsed.data.preferredStartTime,
+      preferredEndTime: parsed.data.preferredEndTime,
+      preferredZones: parsed.data.preferredZones,
+    });
+    res.json({ online, availabilityMode: profile.availabilityMode, profile });
+  }
+);
+
+app.get(
+  '/api/delivery/portal-profile',
+  requireAuth,
+  requireRole(['DELIVERY_PARTNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const ext = await OpsStore.getDeliveryExt(req.user!.userId);
+    const profile = DeliveryPortalStore.getProfile(req.user!.userId, ext);
+    res.json({ profile });
+  }
+);
+
+app.patch(
+  '/api/delivery/portal-profile',
+  requireAuth,
+  requireRole(['DELIVERY_PARTNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        fullName: z.string().trim().max(100).optional(),
+        gender: z.enum(['', 'MALE', 'FEMALE', 'OTHER', 'PREFER_NOT_TO_SAY']).optional(),
+        profilePhotoUrl: z.string().trim().max(500).optional(),
+        dob: z.string().trim().max(20).optional(),
+        emergencyContactName: z.string().trim().max(80).optional(),
+        emergencyContact: z.string().trim().max(20).optional(),
+        residentialAddress: z.string().trim().max(200).optional(),
+        city: z.string().trim().max(80).optional(),
+        pincode: z.string().trim().max(10).optional(),
+        aadhaarMasked: z.string().trim().max(30).optional(),
+        panNumber: z.string().trim().max(20).optional(),
+        drivingLicenseNumber: z.string().trim().max(40).optional(),
+        drivingLicenseExpiry: z.string().trim().max(20).optional(),
+        vehicleType: z.enum(['MOTORCYCLE', 'SCOOTER', 'BICYCLE', 'ELECTRIC_SCOOTER', 'OTHER']).optional(),
+        vehicleModel: z.string().trim().max(80).optional(),
+        vehicleNumber: z.string().trim().max(30).optional(),
+        vehiclePhotoUrl: z.string().trim().max(500).optional(),
+        insuranceExpiry: z.string().trim().max(20).optional(),
+        pollutionCertExpiry: z.string().trim().max(20).optional(),
+        bankHolderName: z.string().trim().max(100).optional(),
+        bankName: z.string().trim().max(80).optional(),
+        bankAccountMasked: z.string().trim().max(40).optional(),
+        ifscCode: z.string().trim().max(20).optional(),
+        upiId: z.string().trim().max(80).optional(),
+        agreementAccepted: z.boolean().optional(),
+        preferredStartTime: z.string().trim().max(10).optional(),
+        preferredEndTime: z.string().trim().max(10).optional(),
+        preferredZones: z.array(z.string().trim().max(80)).max(12).optional(),
+        language: z.enum(['en', 'hi', 'pa', 'mr']).optional(),
+        notificationPrefs: z
+          .object({
+            newRequests: z.boolean().optional(),
+            orderUpdates: z.boolean().optional(),
+            earningsAlerts: z.boolean().optional(),
+            accountAlerts: z.boolean().optional(),
+            soundAlerts: z.boolean().optional(),
+            promotions: z.boolean().optional(),
+          })
+          .optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid profile update.' });
+      return;
+    }
+    const existing = DeliveryPortalStore.getProfile(req.user!.userId);
+    const updated = DeliveryPortalStore.updateProfile(req.user!.userId, {
+      ...parsed.data,
+      notificationPrefs: parsed.data.notificationPrefs
+        ? { ...existing.notificationPrefs, ...parsed.data.notificationPrefs }
+        : existing.notificationPrefs,
+    });
+    // Sync safe fields into legacy OpsStore profile too
+    await OpsStore.updateDeliveryExt(req.user!.userId, {
+      dob: updated.dob,
+      residentialAddress: updated.residentialAddress,
+      city: updated.city,
+      pincode: updated.pincode && /^\d{6}$/.test(updated.pincode) ? updated.pincode : undefined,
+      drivingLicenseNumber: updated.drivingLicenseNumber,
+      panNumber: updated.panNumber,
+      bankAccountMasked: updated.bankAccountMasked,
+      ifscCode: updated.ifscCode,
+      emergencyContact: updated.emergencyContact,
+    }).catch(() => {});
+    res.json({ profile: updated });
+  }
+);
+
+app.post(
+  '/api/delivery/documents',
+  requireAuth,
+  requireRole(['DELIVERY_PARTNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        type: z.enum([
+          'PROFILE_PHOTO',
+          'AADHAAR',
+          'PAN',
+          'DRIVING_LICENSE',
+          'VEHICLE_PHOTO',
+          'VEHICLE_INSURANCE',
+          'POLLUTION_CERT',
+          'BANK_PROOF',
+        ]),
+        label: z.string().trim().max(80).optional(),
+        fileName: z.string().trim().min(1).max(160),
+        fileUrl: z.string().trim().max(600000),
+        documentNumber: z.string().trim().max(40).optional(),
+        expiryDate: z.string().trim().max(20).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid document payload.' });
+      return;
+    }
+    const profile = DeliveryPortalStore.upsertDocument(req.user!.userId, parsed.data);
+    res.status(201).json({ profile });
+  }
+);
+
+app.post(
+  '/api/delivery/training/complete',
+  requireAuth,
+  requireRole(['DELIVERY_PARTNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const parsed = z.object({ moduleId: z.string().trim().min(2).max(50) }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide a valid training moduleId.' });
+      return;
+    }
+    const profile = DeliveryPortalStore.completeTrainingModule(req.user!.userId, parsed.data.moduleId);
+    res.json({ profile });
+  }
+);
+
+app.post(
+  '/api/delivery/orders/:id/reject-with-reason',
+  requireAuth,
+  requireRole(['DELIVERY_PARTNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({ reason: z.string().trim().min(2).max(160) })
+      .safeParse(req.body);
+    const reason = parsed.success ? parsed.data.reason : 'Not available';
+    const order = await Store.getOrderById(req.params.id);
+    OpsStore.recordPartnerRejection(req.user!.userId, req.params.id);
+    DeliveryPortalStore.recordRejection(req.user!.userId, {
+      orderId: req.params.id,
+      orderNumber: order?.orderNumber || req.params.id,
+      restaurantName: order?.restaurantSnapshot?.name || 'Restaurant',
+      reason,
+      at: new Date().toISOString(),
+    });
+    res.json({ ok: true, reason });
+  }
+);
+
+app.post(
+  '/api/delivery/orders/:id/checkpoint',
+  requireAuth,
+  requireRole(['DELIVERY_PARTNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        stage: z.enum(['REACHED_RESTAURANT', 'PICKUP_VERIFIED', 'REACHED_CUSTOMER']),
+        packagesConfirmed: z.number().int().min(1).max(30).optional(),
+        pickupOtpVerified: z.boolean().optional(),
+        pickupQrVerified: z.boolean().optional(),
+        deliveryQrVerified: z.boolean().optional(),
+        customerConfirmed: z.boolean().optional(),
+        proofPhotoUrl: z.string().trim().max(400000).optional(),
+        lat: z.number().min(-90).max(90).optional(),
+        lng: z.number().min(-180).max(180).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid checkpoint update.' });
+      return;
+    }
+    const order = await Store.getOrderById(req.params.id);
+    if (!order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    if (
+      req.user!.role !== 'SUPER_ADMIN' &&
+      order.deliveryPartnerUserId &&
+      order.deliveryPartnerUserId !== req.user!.userId
+    ) {
+      res.status(403).json({ error: 'You are not assigned to this order.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const patch: Record<string, unknown> = {};
+    if (parsed.data.stage === 'REACHED_RESTAURANT') {
+      patch.reachedRestaurantAt = nowIso;
+      await notifyUsersByRole(
+        ['RESTAURANT_OWNER', 'SUPER_ADMIN'],
+        `Rider Arrived: ${order.orderNumber}`,
+        `${req.user!.name} has reached ${order.restaurantSnapshot.name} for pickup.`,
+        'ORDER',
+        { orderId: order.id, orderNumber: order.orderNumber }
+      );
+    } else if (parsed.data.stage === 'PICKUP_VERIFIED') {
+      patch.pickupVerifiedAt = nowIso;
+      if (typeof parsed.data.packagesConfirmed === 'number') patch.packagesConfirmed = parsed.data.packagesConfirmed;
+      if (parsed.data.pickupOtpVerified) patch.pickupOtpVerified = true;
+      if (parsed.data.pickupQrVerified) patch.pickupQrVerified = true;
+    } else if (parsed.data.stage === 'REACHED_CUSTOMER') {
+      patch.reachedCustomerAt = nowIso;
+      if (parsed.data.deliveryQrVerified) patch.deliveryQrVerified = true;
+      if (parsed.data.customerConfirmed) patch.customerConfirmed = true;
+      if (parsed.data.proofPhotoUrl) patch.proofPhotoUrl = parsed.data.proofPhotoUrl;
+      await notifyOrderChange(
+        order,
+        `Rider arrived for ${order.orderNumber}`,
+        `${req.user!.name} has reached your location. Share your 4-digit Delivery OTP.`
+      );
+    }
+    if (typeof parsed.data.lat === 'number' && typeof parsed.data.lng === 'number') {
+      patch.deliveryGps = { lat: parsed.data.lat, lng: parsed.data.lng, at: nowIso };
+      DeliveryPortalStore.recordPartnerLocation(req.user!.userId, parsed.data.lat, parsed.data.lng);
+    }
+    const checkpoint = DeliveryPortalStore.updateCheckpoint(order.id, req.user!.userId, patch);
+    res.json({ checkpoint });
+  }
+);
+
+app.post(
+  '/api/delivery/orders/:id/failed-delivery',
+  requireAuth,
+  requireRole(['DELIVERY_PARTNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        reason: z.enum([
+          'CUSTOMER_NOT_REACHABLE',
+          'CUSTOMER_UNAVAILABLE',
+          'WRONG_ADDRESS',
+          'CUSTOMER_REFUSED',
+          'CUSTOMER_REQUESTED_CANCEL',
+          'LOCATION_INACCESSIBLE',
+          'OTP_MISMATCH',
+        ]),
+        note: z.string().trim().min(5).max(500),
+        evidenceUrl: z.string().trim().max(500).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Provide a reason and explanation.' });
+      return;
+    }
+    const order = await Store.getOrderById(req.params.id);
+    if (!order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    DeliveryPortalStore.recordFailedDelivery(req.user!.userId, {
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      restaurantName: order.restaurantSnapshot.name,
+      reason: parsed.data.reason,
+      note: parsed.data.note,
+    });
+    DeliveryPortalStore.updateCheckpoint(order.id, req.user!.userId, {
+      failedReason: parsed.data.reason,
+      failedNote: parsed.data.note,
+      failedAt: new Date().toISOString(),
+    });
+    const ticket = await AdminStore.createTicket({
+      userId: req.user!.userId,
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      reporterRole: 'DELIVERY',
+      reporterName: req.user!.name,
+      reporterContact: req.user!.email || req.user!.phone || '',
+      category: 'ORDER_ISSUE',
+      subject: `Failed delivery exception (${parsed.data.reason.replace(/_/g, ' ')}) on ${order.orderNumber}`,
+      description: `${parsed.data.note}${parsed.data.evidenceUrl ? ` | Evidence: ${parsed.data.evidenceUrl}` : ''}`,
+    });
+    await OpsStore.setTicketMeta(ticket.id, { priority: 'HIGH', escalated: true });
+    await notifyUsersByRole(
+      ['SUPER_ADMIN'],
+      `Failed Delivery Exception: ${order.orderNumber}`,
+      `${req.user!.name} logged ${parsed.data.reason.replace(/_/g, ' ')} on ${order.orderNumber}.`,
+      'SYSTEM',
+      { orderId: order.id, ticketId: ticket.id }
+    );
+    res.status(201).json({ ticket, ok: true });
+  }
+);
+
+app.get(
+  '/api/delivery/earnings',
+  requireAuth,
+  requireRole(['DELIVERY_PARTNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const [allOrders, ext, settings] = await Promise.all([
+      Store.listAllOrders(),
+      OpsStore.getDeliveryExt(req.user!.userId),
+      AdminStore.getSettings(),
+    ]);
+    const completed = allOrders.filter(
+      (o) =>
+        o.status === 'DELIVERED' &&
+        (req.user!.role === 'SUPER_ADMIN' || !o.deliveryPartnerUserId || o.deliveryPartnerUserId === req.user!.userId)
+    );
+    const minPayout = Number(settings.deliveryPartnerPayoutMin || 25);
+    const summary = DeliveryPortalStore.computeEarningsSummary(req.user!.userId, completed, ext, minPayout);
+    const transactions = DeliveryPortalStore.listWalletTransactions(req.user!.userId, summary.perOrderBreakdown);
+    const withdrawals = DeliveryPortalStore.listWithdrawals(req.user!.userId);
+    const rules = DeliveryPortalStore.getRules();
+    const { incentives, badges, leaderboard } = DeliveryPortalStore.computeIncentivesAndBadges(completed);
+    res.json({ summary, transactions, withdrawals, rules, incentives, badges, leaderboard });
+  }
+);
+
+app.post(
+  '/api/delivery/withdrawals',
+  requireAuth,
+  requireRole(['DELIVERY_PARTNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        amount: z.number().positive().max(200000),
+        method: z.enum(['BANK', 'UPI']),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide a valid withdrawal amount and payout method.' });
+      return;
+    }
+    const [allOrders, ext, settings] = await Promise.all([
+      Store.listAllOrders(),
+      OpsStore.getDeliveryExt(req.user!.userId),
+      AdminStore.getSettings(),
+    ]);
+    const profile = DeliveryPortalStore.getProfile(req.user!.userId, ext);
+    const completed = allOrders.filter(
+      (o) =>
+        o.status === 'DELIVERED' &&
+        (req.user!.role === 'SUPER_ADMIN' || !o.deliveryPartnerUserId || o.deliveryPartnerUserId === req.user!.userId)
+    );
+    const summary = DeliveryPortalStore.computeEarningsSummary(
+      req.user!.userId,
+      completed,
+      ext,
+      Number(settings.deliveryPartnerPayoutMin || 25)
+    );
+    const destination =
+      parsed.data.method === 'UPI'
+        ? profile.upiId
+        : profile.bankAccountMasked || ext.bankAccountMasked;
+    if (!destination) {
+      res.status(400).json({
+        error: `Please save your ${parsed.data.method === 'UPI' ? 'UPI ID' : 'bank account'} in Profile before requesting withdrawal.`,
+      });
+      return;
+    }
+    try {
+      const withdrawal = DeliveryPortalStore.createWithdrawal(
+        req.user!.userId,
+        parsed.data.amount,
+        parsed.data.method,
+        destination,
+        summary.withdrawableBalance
+      );
+      res.status(201).json({ withdrawal });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to request withdrawal.' });
+    }
+  }
+);
+
+app.get(
+  '/api/delivery/history',
+  requireAuth,
+  requireRole(['DELIVERY_PARTNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const [allOrders, settings] = await Promise.all([
+      Store.listAllOrders(),
+      AdminStore.getSettings(),
+    ]);
+    const minPayout = Number(settings.deliveryPartnerPayoutMin || 25);
+    const mine = allOrders.filter(
+      (o) =>
+        ['DELIVERED', 'CANCELLED'].includes(o.status) &&
+        (req.user!.role === 'SUPER_ADMIN' || !o.deliveryPartnerUserId || o.deliveryPartnerUserId === req.user!.userId)
+    );
+    const items = mine.map((o) => {
+      const payout = DeliveryPortalStore.computeOrderPayout(o, minPayout);
+      const cp = DeliveryPortalStore.getCheckpoint(o.id);
+      return {
+        id: o.id,
+        orderNumber: o.orderNumber,
+        status: o.status,
+        restaurantName: o.restaurantSnapshot.name,
+        pickupAddress: o.restaurantSnapshot.address,
+        dropAddress: o.addressSnapshot.fullAddress,
+        recipientName: o.addressSnapshot.recipientName,
+        paymentMethod: o.paymentMethod,
+        distanceKm: payout.distanceKm,
+        durationMins: cp?.durationMins || 26,
+        earnings: payout.total,
+        payoutBreakdown: payout,
+        createdAt: o.createdAt,
+        updatedAt: o.updatedAt,
+        failedReason: cp?.failedReason,
+        failedNote: cp?.failedNote,
+      };
+    });
+    const rejected = DeliveryPortalStore.getRejectedHistory(req.user!.userId);
+    const failed = DeliveryPortalStore.getFailedHistory(req.user!.userId);
+    res.json({ items, rejected, failed });
+  }
+);
+
+app.get(
+  '/api/delivery/performance',
+  requireAuth,
+  requireRole(['DELIVERY_PARTNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const allOrders = await Store.listAllOrders();
+    const completed = allOrders.filter(
+      (o) =>
+        o.status === 'DELIVERED' &&
+        (req.user!.role === 'SUPER_ADMIN' || !o.deliveryPartnerUserId || o.deliveryPartnerUserId === req.user!.userId)
+    );
+    const cancelledCount = allOrders.filter(
+      (o) => o.status === 'CANCELLED' && o.deliveryPartnerUserId === req.user!.userId
+    ).length;
+    const rejectedCount = DeliveryPortalStore.getRejectedHistory(req.user!.userId).length;
+    const allReviews = await Promise.all(
+      Array.from(new Set(completed.map((o) => o.restaurantId))).map((rid) =>
+        Store.listRestaurantReviews(rid).catch(() => [])
+      )
+    );
+    const flatReviews = allReviews.flat();
+    const metrics = DeliveryPortalStore.computePerformanceMetrics(
+      completed,
+      cancelledCount,
+      rejectedCount,
+      flatReviews
+    );
+    const { badges, leaderboard } = DeliveryPortalStore.computeIncentivesAndBadges(completed);
+    res.json({ metrics, badges, leaderboard });
+  }
+);
+
+app.post(
+  '/api/delivery/support-ticket',
+  requireAuth,
+  requireRole(['DELIVERY_PARTNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        orderId: z.string().trim().max(80).optional(),
+        orderNumber: z.string().trim().max(60).optional(),
+        group: z.enum(['RESTAURANT', 'CUSTOMER', 'DELIVERY', 'SAFETY']),
+        issueType: z.string().trim().min(2).max(80),
+        description: z.string().trim().min(5).max(800),
+        evidenceUrl: z.string().trim().max(500).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Provide issue category and description.' });
+      return;
+    }
+    const ticket = await AdminStore.createTicket({
+      userId: req.user!.userId,
+      orderId: parsed.data.orderId || undefined,
+      orderNumber: parsed.data.orderNumber || undefined,
+      reporterRole: 'DELIVERY',
+      reporterName: req.user!.name,
+      reporterContact: req.user!.email || req.user!.phone || '',
+      category: parsed.data.group === 'SAFETY' ? 'APP_ISSUE' : 'DELIVERY_DELAY',
+      subject: `[${parsed.data.group}] ${parsed.data.issueType}${parsed.data.orderNumber ? ` — ${parsed.data.orderNumber}` : ''}`,
+      description: `${parsed.data.description}${parsed.data.evidenceUrl ? ` | Evidence: ${parsed.data.evidenceUrl}` : ''}`,
+    });
+    if (parsed.data.group === 'SAFETY') {
+      await OpsStore.setTicketMeta(ticket.id, { priority: 'URGENT', escalated: true });
+    }
+    res.status(201).json({ ticket });
+  }
+);
+
+app.post(
+  '/api/delivery/sos',
+  requireAuth,
+  requireRole(['DELIVERY_PARTNER', 'SUPER_ADMIN']),
+  async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        orderId: z.string().trim().max(80).optional(),
+        lat: z.number().min(-90).max(90).optional(),
+        lng: z.number().min(-180).max(180).optional(),
+        note: z.string().trim().max(400).optional(),
+      })
+      .safeParse(req.body);
+    const data = parsed.success ? parsed.data : {};
+    const sos = DeliveryPortalStore.recordSos({
+      userId: req.user!.userId,
+      userName: req.user!.name,
+      orderId: data.orderId,
+      lat: data.lat,
+      lng: data.lng,
+      note: data.note || 'Emergency SOS triggered by delivery partner.',
+    });
+    const ticket = await AdminStore.createTicket({
+      userId: req.user!.userId,
+      orderId: data.orderId || undefined,
+      reporterRole: 'DELIVERY',
+      reporterName: req.user!.name,
+      reporterContact: req.user!.phone || req.user!.email || '',
+      category: 'APP_ISSUE',
+      subject: `URGENT SOS ALERT — ${req.user!.name}`,
+      description: `${sos.note}${typeof data.lat === 'number' && typeof data.lng === 'number' ? ` | GPS: ${data.lat.toFixed(5)}, ${data.lng.toFixed(5)}` : ''}`,
+    });
+    await OpsStore.setTicketMeta(ticket.id, { priority: 'URGENT', escalated: true });
+    await notifyUsersByRole(
+      ['SUPER_ADMIN'],
+      `URGENT SOS: ${req.user!.name}`,
+      `${sos.note}`,
+      'SYSTEM',
+      { sosId: sos.id, ticketId: ticket.id }
+    );
+    res.status(201).json({ sos, ticket });
+  }
+);
+
+// ---------------- ADMIN DELIVERY ECOSYSTEM CONTROLS ----------------
+app.get('/api/admin/delivery-rules', requireAuth, requireRole(['SUPER_ADMIN']), async (_req, res) => {
+  res.json({ rules: DeliveryPortalStore.getRules() });
+});
+
+app.patch('/api/admin/delivery-rules', requireAuth, requireRole(['SUPER_ADMIN']), async (req: AuthedRequest, res) => {
+  const parsed = z
+    .object({
+      baseFeePerOrder: z.number().min(10).max(500).optional(),
+      perKmRate: z.number().min(1).max(100).optional(),
+      peakHourBonus: z.number().min(0).max(300).optional(),
+      peakHourLabel: z.string().trim().max(100).optional(),
+      rainBonus: z.number().min(0).max(300).optional(),
+      rainModeActive: z.boolean().optional(),
+      surgeBonus: z.number().min(0).max(300).optional(),
+      weekendBonus: z.number().min(0).max(300).optional(),
+      fiveDeliveryBonus: z.number().min(0).max(2000).optional(),
+      tenDeliveryBonus: z.number().min(0).max(5000).optional(),
+      weeklyTargetCount: z.number().int().min(1).max(300).optional(),
+      weeklyTargetBonus: z.number().min(0).max(10000).optional(),
+      monthlyTargetCount: z.number().int().min(1).max(1000).optional(),
+      monthlyTargetBonus: z.number().min(0).max(50000).optional(),
+      referralBonus: z.number().min(0).max(5000).optional(),
+      minWithdrawalAmount: z.number().min(10).max(5000).optional(),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid rules.' });
+    return;
+  }
+  const rules = DeliveryPortalStore.updateRules(parsed.data, req.user!.name);
+  await AdminStore.logAudit({
+    actorId: req.user!.userId,
+    actorRole: req.user!.role,
+    action: 'UPDATE_DELIVERY_RULES',
+    resourceType: 'SETTINGS',
+    resourceId: 'delivery-rules',
+    details: parsed.data,
+  });
+  res.json({ rules });
+});
+
+app.get('/api/admin/delivery-live', requireAuth, requireRole(['SUPER_ADMIN']), async (_req, res) => {
+  const [agents, orders] = await Promise.all([
+    AdminStore.listDeliveryAgents(),
+    Store.listAllOrders(),
+  ]);
+  const liveAgents = agents.map((a) => ({
+    ...a,
+    lastLocation: DeliveryPortalStore.getLastKnownLocation(a.userId),
+    portalProfile: DeliveryPortalStore.getProfile(a.userId),
+  }));
+  const activeDeliveries = orders.filter((o) =>
+    ['READY', 'PARTNER_ASSIGNED', 'PICKED_UP', 'ON_THE_WAY'].includes(o.status) &&
+    o.fulfillmentType === 'DELIVERY'
+  );
+  res.json({ agents: liveAgents, activeDeliveries, sosEvents: DeliveryPortalStore.listSosEvents() });
+});
+
+app.post('/api/admin/delivery-agents/:userId/documents/review', requireAuth, requireRole(['SUPER_ADMIN']), async (req: AuthedRequest, res) => {
+  const parsed = z
+    .object({
+      docType: z.enum([
+        'PROFILE_PHOTO',
+        'AADHAAR',
+        'PAN',
+        'DRIVING_LICENSE',
+        'VEHICLE_PHOTO',
+        'VEHICLE_INSURANCE',
+        'POLLUTION_CERT',
+        'BANK_PROOF',
+      ]),
+      status: z.enum(['VERIFIED', 'REJECTED']),
+      reason: z.string().trim().max(240).optional(),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Provide docType and status.' });
+    return;
+  }
+  const profile = DeliveryPortalStore.adminReviewDocument(
+    req.params.userId,
+    parsed.data.docType,
+    parsed.data.status,
+    parsed.data.reason || ''
+  );
+  await AdminStore.logAudit({
+    actorId: req.user!.userId,
+    actorRole: req.user!.role,
+    action: 'REVIEW_DELIVERY_DOCUMENT',
+    resourceType: 'DELIVERY_PARTNER',
+    resourceId: req.params.userId,
+    details: parsed.data,
+  });
+  res.json({ profile });
+});
+
+app.post('/api/admin/orders/:id/reassign-delivery', requireAuth, requireRole(['SUPER_ADMIN']), async (req: AuthedRequest, res) => {
+  const parsed = z.object({ partnerUserId: z.string().trim().min(1) }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Provide partnerUserId.' });
+    return;
+  }
+  const order = await Store.getOrderById(req.params.id);
+  if (!order) {
+    res.status(404).json({ error: 'Order not found.' });
+    return;
+  }
+  const partner = await Store.findUserById(parsed.data.partnerUserId);
+  const updated = await Store.updateOrderStatus(
+    order.id,
+    order.status === 'READY' ? 'PARTNER_ASSIGNED' : order.status,
+    `Admin reassigned delivery to ${partner?.name || parsed.data.partnerUserId}.`,
+    { deliveryPartnerUserId: parsed.data.partnerUserId }
+  );
+  res.json({ order: updated });
+});
 
 // GST Invoice / Receipt JSON (owner or SUPER_ADMIN only)
 app.get('/api/orders/:id/invoice', requireAuth, async (req: AuthedRequest, res) => {
@@ -3342,14 +5672,24 @@ app.put('/api/admin/content/:key', requireAuth, requireRole(['SUPER_ADMIN']), as
   res.json({ item });
 });
 
-// Super Admin partner inquiries (with optional role promotion!)
+// Super Admin partner inquiries (auto-promotes user + provisions restaurant or delivery fleet profile)
 app.get(
   '/api/admin/inquiries',
   requireAuth,
   requireRole(['SUPER_ADMIN']),
   async (_req: AuthedRequest, res) => {
     const inquiries = await Store.listPartnerInquiries();
-    res.json({ inquiries });
+    const enriched = await Promise.all(
+      inquiries.map(async (inq) => {
+        const acct = await Store.findUserByEmail(inq.email);
+        return {
+          ...inq,
+          hasAccount: Boolean(acct),
+          accountRole: acct?.role || null,
+        };
+      })
+    );
+    res.json({ inquiries: enriched });
   }
 );
 
@@ -3374,9 +5714,55 @@ app.post(
       return;
     }
     let promoted = false;
+    let restaurantCreated = false;
+    let deliveryProfileCreated = false;
     if (parsed.data.status === 'APPROVED' && parsed.data.promoteUser !== false) {
       const nextRole = inquiry.type === 'DELIVERY' ? 'DELIVERY_PARTNER' : 'RESTAURANT_OWNER';
       promoted = await AdminStore.promoteUserByEmail(inquiry.email, nextRole);
+      const acct = await Store.findUserByEmail(inquiry.email);
+      if (acct) {
+        if (inquiry.type === 'RESTAURANT') {
+          const owned = await Store.listRestaurantsByOwner(acct.id);
+          if (owned.length === 0) {
+            await AdminStore.createRestaurant({
+              name: inquiry.businessName || `${inquiry.name}'s Kitchen`,
+              description: `Local partner kitchen in ${inquiry.area}. Update description, cover image, and menu from your Restaurant Dashboard.`,
+              coverImage: '/src/assets/images/dish_north_indian_thali_1798108475986.jpg',
+              cuisines: ['North Indian'],
+              category: 'Restaurant',
+              isPureVeg: false,
+              averageCostForTwo: 300,
+              avgPrepTimeMins: 25,
+              deliveryRadiusKm: 6,
+              deliveryFee: 29,
+              packagingFee: 15,
+              minOrderAmount: 0,
+              contactPhone: inquiry.phone,
+              addressLine1: inquiry.area,
+              landmark: '',
+              pincode: '335701',
+              ownerUserId: acct.id,
+            });
+            restaurantCreated = true;
+          }
+          await Store.addNotification({
+            userId: acct.id,
+            title: 'Restaurant partner request approved!',
+            body: `Your kitchen "${inquiry.businessName || inquiry.name}" is now live. Open the Restaurant Dashboard to manage your menu and incoming orders.`,
+            type: 'SYSTEM',
+          }).catch(() => {});
+        } else {
+          deliveryProfileCreated = await AdminStore.ensureDeliveryPartnerProfile(acct.id, {
+            area: inquiry.area,
+          });
+          await Store.addNotification({
+            userId: acct.id,
+            title: 'Delivery partner request approved!',
+            body: 'Your rider account is active. Open the Delivery Dashboard and toggle Go Online to start picking up orders.',
+            type: 'SYSTEM',
+          }).catch(() => {});
+        }
+      }
     }
     await AdminStore.logAudit({
       actorId: req.user!.userId,
@@ -3384,9 +5770,15 @@ app.post(
       action: `INQUIRY_${parsed.data.status}`,
       resourceType: 'PARTNER_INQUIRY',
       resourceId: inquiry.id,
-      details: { type: inquiry.type, email: inquiry.email, promoted },
+      details: {
+        type: inquiry.type,
+        email: inquiry.email,
+        promoted,
+        restaurantCreated,
+        deliveryProfileCreated,
+      },
     });
-    res.json({ inquiry, promoted });
+    res.json({ inquiry, promoted, restaurantCreated, deliveryProfileCreated });
   }
 );
 
@@ -3864,23 +6256,127 @@ app.get('/api/portal/summary', async (_req, res) => {
   res.json({ summary, database: getMongoStatus(), collections: COLLECTION_NAMES });
 });
 
-app.post('/api/onboarding/partner', async (req, res) => {
+app.get('/api/onboarding/my-status', requireAuth, async (req: AuthedRequest, res) => {
+  const userDoc = await Store.findUserById(req.user!.userId);
+  if (!userDoc) {
+    res.status(404).json({ error: 'Account not found.' });
+    return;
+  }
+  const typeParam =
+    req.query.type === 'RESTAURANT' || req.query.type === 'DELIVERY'
+      ? req.query.type
+      : undefined;
+  const inquiry = userDoc.email
+    ? await Store.findLatestInquiryByEmail(userDoc.email, typeParam)
+    : null;
+  const { passwordHash: _ph, ...safeUser } = userDoc;
+  // Auto-issue refreshed JWT when admin has just promoted this user's role
+  const refreshedToken =
+    userDoc.role !== req.user!.role
+      ? signToken({
+          userId: userDoc.id,
+          role: userDoc.role,
+          name: userDoc.name,
+          email: userDoc.email,
+          phone: userDoc.phone,
+          tokenVersion: Number(userDoc.tokenVersion || 0),
+        })
+      : null;
+  res.json({
+    inquiry,
+    user: safeUser,
+    ...(refreshedToken ? { token: refreshedToken } : {}),
+  });
+});
+
+app.post('/api/onboarding/partner', attachOptionalAuth, async (req: AuthedRequest, res) => {
   const parsed = z
     .object({
       type: z.enum(['RESTAURANT', 'DELIVERY']),
       name: z.string().trim().min(2).max(100),
       businessName: z.string().trim().max(120).optional(),
-      phone: z.string().trim().regex(/^[6-9]\d{9}$/),
+      phone: z.string().trim().regex(/^[6-9]\d{9}$/, 'Enter a valid 10-digit Indian mobile number.'),
       email: z.string().trim().email(),
       area: z.string().trim().min(2).max(120),
+      password: z.string().min(8, 'Password must be at least 8 characters.').max(100).optional(),
     })
     .safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid onboarding details.' });
     return;
   }
-  const inquiry = await Store.addPartnerInquiry(parsed.data);
-  res.status(201).json({ inquiry, message: 'Application received. Admin review happens in Phase 4.' });
+
+  const normalizedEmail = parsed.data.email.trim().toLowerCase();
+  let accountCreated = false;
+  let sessionToken: string | undefined;
+  let safeUser: any;
+
+  // If password is supplied and no account exists yet, create a CUSTOMER login safely (never self-grant partner role)
+  if (!req.user && parsed.data.password) {
+    const existing = await Store.findUserByEmail(normalizedEmail);
+    if (existing) {
+      res.status(409).json({
+        error: 'An account with this email already exists. Please sign in first, then submit your partner request.',
+      });
+      return;
+    }
+    const existingPhone = await Store.findUserByPhone(parsed.data.phone);
+    if (existingPhone) {
+      res.status(409).json({
+        error: 'This mobile number is already registered. Please sign in first.',
+      });
+      return;
+    }
+    const acceptedAt = new Date().toISOString();
+    const createdUser = await Store.createUser({
+      name: parsed.data.name,
+      email: normalizedEmail,
+      phone: parsed.data.phone,
+      passwordHash: hashPassword(parsed.data.password),
+      role: 'CUSTOMER',
+      isVerified: true,
+      termsAcceptedAt: acceptedAt,
+      privacyAcceptedAt: acceptedAt,
+      policyVersion: '2026-01',
+    });
+    accountCreated = true;
+    sessionToken = signToken({
+      userId: createdUser.id,
+      role: createdUser.role,
+      name: createdUser.name,
+      email: createdUser.email,
+      phone: createdUser.phone,
+      tokenVersion: Number(createdUser.tokenVersion || 0),
+    });
+    const { passwordHash: _ph, ...cleaned } = createdUser;
+    safeUser = cleaned;
+  }
+
+  const inquiry = await Store.addPartnerInquiry({
+    type: parsed.data.type,
+    name: parsed.data.name,
+    businessName: parsed.data.businessName,
+    phone: parsed.data.phone,
+    email: normalizedEmail,
+    area: parsed.data.area,
+  });
+
+  await notifyUsersByRole(
+    ['SUPER_ADMIN'],
+    `New ${parsed.data.type === 'RESTAURANT' ? 'Restaurant' : 'Delivery'} Partner Request`,
+    `${parsed.data.businessName ? `${parsed.data.businessName} · ` : ''}${parsed.data.name} (${parsed.data.area})`,
+    'SYSTEM',
+    { inquiryId: inquiry.id, type: parsed.data.type }
+  );
+
+  res.status(201).json({
+    inquiry,
+    accountCreated,
+    ...(sessionToken ? { token: sessionToken, user: safeUser } : {}),
+    message: accountCreated
+      ? 'Account created and partner application submitted! Once the Super Admin approves it, your dashboard unlocks automatically.'
+      : 'Application received! The Super Admin can review and approve it inside the Admin Console.',
+  });
 });
 
 // 404 for unknown API routes
@@ -3889,8 +6385,22 @@ app.use('/api', (_req, res) => {
 });
 
 // Global error handler — never leak internal stack traces to clients
-app.use((err: Error, _req: Request, res: Response, _next: express.NextFunction) => {
+app.use((err: Error, req: Request, res: Response, _next: express.NextFunction) => {
   if (res.headersSent) return;
+  const msg = String(err?.message || err || '');
+  if (
+    err?.name === 'MongooseError' ||
+    err?.name === 'MongoNetworkError' ||
+    msg.includes('buffering timed out')
+  ) {
+    console.warn('[Khao Ji] Database offline — returning fallback response');
+    if (req.method === 'GET') {
+      res.json(req.path.endsWith('s') || req.path.endsWith('s/') ? [] : {});
+      return;
+    }
+    res.status(503).json({ error: 'Service temporarily unavailable (database offline)' });
+    return;
+  }
   console.error('[Khao Ji] Unhandled error:', err?.message || err);
   res.status(500).json({ error: 'An unexpected server error occurred.' });
 });

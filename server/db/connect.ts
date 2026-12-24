@@ -38,9 +38,10 @@ export async function connectMongo(): Promise<boolean> {
 
   if (!connectionPromise) {
     mongoose.set('strictQuery', true);
+    mongoose.set('bufferCommands', false);
     connectionPromise = mongoose
       .connect(APP_CONFIG.mongoUri, {
-        serverSelectionTimeoutMS: 10000,
+        serverSelectionTimeoutMS: 5000,
         maxPoolSize: 10,
       })
       .then((m) => {

@@ -586,6 +586,37 @@ export const AdminStore = {
     return true;
   },
 
+  async ensureDeliveryPartnerProfile(
+    userId: string,
+    meta: { area?: string; vehicleType?: string }
+  ): Promise<boolean> {
+    if (useMongo() && /^[a-f0-9]{24}$/i.test(userId)) {
+      const existing = await Models.DeliveryPartner.findOne({ userId }).lean();
+      if (existing) {
+        await Models.DeliveryPartner.updateOne(
+          { userId },
+          {
+            $set: {
+              verificationStatus: 'APPROVED',
+              ...(meta.area ? { area: meta.area } : {}),
+            },
+          }
+        );
+        return false;
+      }
+      await Models.DeliveryPartner.create({
+        userId,
+        area: meta.area || '',
+        vehicleType: meta.vehicleType || 'BIKE',
+        vehicleNumber: 'TBD',
+        verificationStatus: 'APPROVED',
+        isOnline: false,
+      });
+      return true;
+    }
+    return true;
+  },
+
   // ---------------- DELIVERY AGENTS FLEET ----------------
   async listDeliveryAgents(): Promise<DeliveryAgentRow[]> {
     if (useMongo()) {
@@ -1050,6 +1081,7 @@ export const AdminStore = {
     lat?: number;
     lng?: number;
     offerBanner?: string;
+    ownerUserId?: string;
   }) {
     const slugBase = input.name
       .toLowerCase()
@@ -1095,6 +1127,9 @@ export const AdminStore = {
         isNewlyLaunched: true,
         isDemo: false,
         offerBanner: input.offerBanner || '',
+        ...(input.ownerUserId && /^[a-f0-9]{24}$/i.test(input.ownerUserId)
+          ? { ownerUserId: input.ownerUserId }
+          : {}),
       });
       return { id: String(doc._id), slug: doc.slug, name: doc.name, isOpen: true };
     }
@@ -1138,6 +1173,7 @@ export const AdminStore = {
       isDemo: false,
       offerBanner: input.offerBanner || '',
       operatingHours: 'Open now',
+      ...(input.ownerUserId ? { ownerUserId: input.ownerUserId } : {}),
     };
     DEMO_RESTAURANTS.unshift(created);
     return { id: created.id, slug: created.slug, name: created.name, isOpen: true };

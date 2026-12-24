@@ -43,6 +43,11 @@ export const APP_CONFIG = {
   sms: {
     configured: Boolean(process.env.SMS_API_KEY),
   },
+  razorpay: {
+    keyId: process.env.RAZORPAY_KEY_ID?.trim() || '',
+    keySecret: process.env.RAZORPAY_KEY_SECRET?.trim() || '',
+    webhookSecret: process.env.RAZORPAY_WEBHOOK_SECRET?.trim() || '',
+  },
   fees: {
     platformFee: 7,
     gstRate: 0.05, // 5% GST on restaurant food & services
@@ -54,6 +59,9 @@ export const APP_CONFIG = {
 
 export const isDirectUpiConfigured = () =>
   Boolean(APP_CONFIG.upi.merchantId && /^[a-zA-Z0-9._-]{2,}@[a-zA-Z]{2,}$/.test(APP_CONFIG.upi.merchantId));
+
+export const isRazorpayConfigured = () =>
+  Boolean(APP_CONFIG.razorpay.keyId && APP_CONFIG.razorpay.keySecret);
 
 export const isEnvAdminConfigured = () =>
   Boolean(

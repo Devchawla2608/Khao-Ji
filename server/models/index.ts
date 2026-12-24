@@ -374,7 +374,7 @@ const OrderSchema = new Schema(
     },
     paymentMethod: {
       type: String,
-      enum: ['DIRECT_UPI', 'COD'],
+      enum: ['DIRECT_UPI', 'COD', 'ADMIN_COUPON'],
       required: true,
     },
     paymentStatus: {
@@ -399,7 +399,7 @@ const PaymentSchema = new Schema(
   {
     orderId: { type: Types.ObjectId, ref: 'Order', required: true, index: true },
     userId: { type: Types.ObjectId, ref: 'User', required: true },
-    provider: { type: String, enum: ['DIRECT_UPI', 'COD'], required: true },
+    provider: { type: String, enum: ['DIRECT_UPI', 'COD', 'ADMIN_COUPON'], required: true },
     providerOrderId: { type: String, sparse: true, unique: true },
     providerPaymentId: { type: String, sparse: true, unique: true },
     amountPaise: { type: Number, required: true },
@@ -528,6 +528,8 @@ const CouponSchema = new Schema(
     minOrderAmount: { type: Number, default: 0 },
     maxDiscountAmount: { type: Number, default: 0 },
     firstOrderOnly: { type: Boolean, default: false },
+    adminOnly: { type: Boolean, default: false },
+    waiveAllFees: { type: Boolean, default: false },
     restaurantId: { type: Types.ObjectId, ref: 'Restaurant' },
     usageLimit: { type: Number, default: 10000 },
     usedCount: { type: Number, default: 0 },

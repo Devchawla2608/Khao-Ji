@@ -33,6 +33,8 @@ interface Inquiry {
   email: string;
   area: string;
   status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  hasAccount?: boolean;
+  accountRole?: string | null;
   createdAt: string;
 }
 
@@ -220,21 +222,35 @@ export function PortalPage({
 
   const handleReviewInquiry = async (id: string, status: 'APPROVED' | 'REJECTED') => {
     try {
-      const res = await apiFetch<{ inquiry: Inquiry; promoted?: boolean }>(
-        `/api/admin/inquiries/${id}/review`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ status, promoteUser: status === 'APPROVED' }),
-        }
-      );
-      setInquiries((prev) => prev.map((i) => (i.id === id ? res.inquiry : i)));
+      const res = await apiFetch<{
+        inquiry: Inquiry;
+        promoted?: boolean;
+        restaurantCreated?: boolean;
+        deliveryProfileCreated?: boolean;
+      }>(`/api/admin/inquiries/${id}/review`, {
+        method: 'POST',
+        body: JSON.stringify({ status, promoteUser: status === 'APPROVED' }),
+      });
+      setInquiries((prev) => prev.map((i) => (i.id === id ? { ...i, ...res.inquiry } : i)));
       loadSummary();
-      toast(
-        status === 'APPROVED' && res.promoted
-          ? `Approved and promoted account to ${res.inquiry.type === 'DELIVERY' ? 'DELIVERY_PARTNER' : 'RESTAURANT_OWNER'}`
-          : `Application marked ${status.toLowerCase()}`,
-        'success'
-      );
+      if (status === 'APPROVED') {
+        const extras: string[] = [];
+        if (res.promoted) {
+          extras.push(
+            `promoted to ${res.inquiry.type === 'DELIVERY' ? 'Delivery Partner' : 'Restaurant Owner'}`
+          );
+        }
+        if (res.restaurantCreated) extras.push('kitchen created & linked');
+        if (res.deliveryProfileCreated) extras.push('rider profile created');
+        toast(
+          extras.length > 0
+            ? `Approved — ${extras.join(', ')}.`
+            : 'Approved (applicant still needs to register with this email to sign in).',
+          'success'
+        );
+      } else {
+        toast('Application marked rejected', 'info');
+      }
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Unable to update application', 'error');
     }
@@ -515,9 +531,16 @@ export function PortalPage({
 
           {/* Partner Onboarding Applications Queue */}
           <div className="pt-6 space-y-3">
-            <h2 className="font-display text-xl font-semibold">
-              Partner Onboarding Applications ({inquiries.length})
-            </h2>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h2 className="font-display text-xl font-semibold">
+                Partner Onboarding Applications ({inquiries.length})
+              </h2>
+              {inquiries.filter((i) => i.status === 'PENDING').length > 0 && (
+                <span className="px-2.5 py-0.5 text-[11px] font-semibold rounded-full bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-200 border border-amber-300 dark:border-amber-700">
+                  {inquiries.filter((i) => i.status === 'PENDING').length} pending review
+                </span>
+              )}
+            </div>
             {inquiries.length === 0 ? (
               <div className="p-6 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-500">
                 No restaurant or delivery applications submitted yet.
@@ -529,12 +552,27 @@ export function PortalPage({
                     key={inq.id}
                     className="p-4 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
                   >
-                    <div className="space-y-0.5 text-sm">
-                      <p className="font-semibold">
-                        {inq.businessName ? `${inq.businessName} — ` : ''}
-                        {inq.name}{' '}
-                        <span className="text-xs font-normal text-zinc-500">({inq.type})</span>
-                      </p>
+                    <div className="space-y-1 text-sm">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="font-semibold">
+                          {inq.businessName ? `${inq.businessName} — ` : ''}
+                          {inq.name}{' '}
+                          <span className="text-xs font-normal text-zinc-500">({inq.type})</span>
+                        </p>
+                        {inq.hasAccount !== undefined && (
+                          <span
+                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                              inq.hasAccount
+                                ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                                : 'bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400'
+                            }`}
+                          >
+                            {inq.hasAccount
+                              ? `Account ready${inq.accountRole ? ` · ${inq.accountRole}` : ''}`
+                              : 'No login yet — email must register'}
+                          </span>
+                        )}
+                      </div>
                       <p className="text-xs text-zinc-500">
                         {inq.phone} · {inq.email} · {inq.area} · Status:{' '}
                         <span className="font-medium text-zinc-900 dark:text-zinc-100">

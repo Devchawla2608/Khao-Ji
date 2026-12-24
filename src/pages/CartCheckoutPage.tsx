@@ -1,13 +1,16 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
+  Clock,
   Copy,
   ExternalLink,
+  Loader2,
   LocateFixed,
   Lock,
   Minus,
   Plus,
+  RefreshCw,
   ShieldCheck,
   Tag,
   X,
@@ -23,6 +26,7 @@ interface UpiIntentResponse {
   paymentRef: string;
   payableAmount: number;
   loyaltyDiscount: number;
+  couponCode?: string | null;
   bill: {
     subtotal: number;
     packagingFee: number;
@@ -38,6 +42,11 @@ interface UpiIntentResponse {
   merchantId: string;
   merchantName: string;
   restaurantName: string;
+  gatewayMode: 'razorpay' | 'direct_upi' | 'admin_free';
+  qrImageUrl?: string | null;
+  upiUri?: string;
+  expiresAt?: string;
+  autoVerifySupported?: boolean;
 }
 
 export function CartCheckoutPage() {
@@ -76,10 +85,14 @@ export function CartCheckoutPage() {
   });
   const [paymentMethod, setPaymentMethod] = useState<'DIRECT_UPI' | 'COD'>('DIRECT_UPI');
 
-  // Step 2 (payment-first Direct UPI — NO order exists in DB until UTR is submitted)
+  // Step 2 (payment-first auto-verified UPI — NO UTR entry required!)
   const [intent, setIntent] = useState<UpiIntentResponse | null>(null);
-  const [utr, setUtr] = useState('');
-  const [paidConfirmed, setPaidConfirmed] = useState(false);
+  const [payStatus, setPayStatus] = useState<'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED'>('PENDING');
+  const [checkingStatus, setCheckingStatus] = useState(false);
+  const [applyingAdminCoupon, setApplyingAdminCoupon] = useState(false);
+  const [simulatingPaid, setSimulatingPaid] = useState(false);
+  const [secondsLeft, setSecondsLeft] = useState(900);
+  const autoSubmittedRef = useRef<string | null>(null);
 
   // Manual address form for checkout
   const [addrName, setAddrName] = useState(user?.name || '');
@@ -89,6 +102,8 @@ export function CartCheckoutPage() {
   const [addrLandmark, setAddrLandmark] = useState('');
   const [addrInstructions, setAddrInstructions] = useState('');
 
+  const isAdmin = user?.role === 'SUPER_ADMIN';
+
   useEffect(() => {
     refreshCart(fulfillment);
   }, [fulfillment, refreshCart]);
@@ -97,6 +112,9 @@ export function CartCheckoutPage() {
     apiFetch<{ coupons: Coupon[] }>('/api/coupons')
       .then((d) => setAvailableCoupons(d.coupons))
       .catch(() => {});
+  }, [user?.id, user?.role]);
+
+  useEffect(() => {
     apiFetch<{ fees?: { codEnabled?: boolean; codMaxOrderAmount?: number } }>('/api/config/fees')
       .then((d) => {
         if (d.fees) {
@@ -123,6 +141,8 @@ export function CartCheckoutPage() {
   }, [user]);
 
   const directUpiReady = Boolean(health?.upi?.configured);
+  const razorpayReady = Boolean(health?.integrations?.razorpay);
+  const gatewayReady = razorpayReady || directUpiReady;
   const maxLoyaltyDiscount =
     user && user.loyaltyPoints > 0
       ? Math.min(user.loyaltyPoints, Math.floor(cart.bill.subtotal * 0.2))
@@ -174,7 +194,117 @@ export function CartCheckoutPage() {
     };
   };
 
-  // Step 1: Validate everything server-side and open the UPI payment screen (NO order created yet!)
+  const createPaymentIntent = useCallback(async () => {
+    const { payload: addressPayload, error: addrErr } = buildAddressPayload();
+    if (addrErr) {
+      throw new Error(addrErr);
+    }
+    const res = await apiFetch<UpiIntentResponse>('/api/payments/upi-intent', {
+      method: 'POST',
+      body: JSON.stringify({
+        fulfillmentType: fulfillment,
+        useLoyaltyPoints: useLoyaltyPoints && maxLoyaltyDiscount > 0,
+        address: addressPayload,
+      }),
+    });
+    autoSubmittedRef.current = null;
+    setIntent(res);
+    setPayStatus(res.gatewayMode === 'admin_free' ? 'PAID' : 'PENDING');
+    if (res.expiresAt) {
+      setSecondsLeft(Math.max(0, Math.floor((new Date(res.expiresAt).getTime() - Date.now()) / 1000)));
+    } else {
+      setSecondsLeft(900);
+    }
+    return res;
+  }, [fulfillment, useLoyaltyPoints, maxLoyaltyDiscount, selectedAddressId, savedAddresses, addrName, addrPhone, addrHouse, addrStreet, addrLandmark, addrInstructions, location]);
+
+  // Complete order automatically after server confirms payment OR Admin ₹0 coupon is active
+  const finalizeOrder = useCallback(
+    async (activeIntent: UpiIntentResponse, methodOverride?: 'DIRECT_UPI' | 'ADMIN_COUPON') => {
+      const { payload: addressPayload, error: addrErr } = buildAddressPayload();
+      if (addrErr) {
+        setError(addrErr);
+        return;
+      }
+      setSubmitting(true);
+      setError('');
+      try {
+        const method =
+          methodOverride ||
+          (activeIntent.gatewayMode === 'admin_free' || activeIntent.payableAmount === 0
+            ? 'ADMIN_COUPON'
+            : 'DIRECT_UPI');
+        const res = await apiFetch<{ order: Order }>('/api/orders/checkout', {
+          method: 'POST',
+          body: JSON.stringify({
+            fulfillmentType: fulfillment,
+            paymentMethod: method,
+            paymentRef: activeIntent.paymentRef,
+            contactlessDelivery: contactless,
+            useLoyaltyPoints: useLoyaltyPoints && maxLoyaltyDiscount > 0,
+            scheduledFor: scheduledFor || undefined,
+            address: addressPayload,
+          }),
+        });
+        await Promise.all([refreshCart(), useLoyaltyPoints ? refreshUser() : Promise.resolve()]);
+        toast(
+          method === 'ADMIN_COUPON'
+            ? `Admin order ${res.order.orderNumber} confirmed (₹0)!`
+            : `Payment verified! Order ${res.order.orderNumber} confirmed.`,
+          'success'
+        );
+        navigate(`/orders/${res.order.id}`);
+      } catch (err) {
+        autoSubmittedRef.current = null;
+        setError(err instanceof Error ? err.message : 'Unable to place order after payment.');
+      } finally {
+        setSubmitting(false);
+      }
+    },
+    [fulfillment, contactless, useLoyaltyPoints, maxLoyaltyDiscount, scheduledFor, refreshCart, refreshUser, toast, navigate, selectedAddressId, savedAddresses, addrName, addrPhone, addrHouse, addrStreet, addrLandmark, addrInstructions, location]
+  );
+
+  // Automatic status polling while on Step 2 waiting for UPI payment confirmation
+  useEffect(() => {
+    if (step !== 'payment' || !intent || intent.gatewayMode === 'admin_free' || payStatus !== 'PENDING') {
+      return;
+    }
+    let cancelled = false;
+    const pollStatus = async () => {
+      try {
+        const statusRes = await apiFetch<{
+          status: 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED';
+          gatewayPaymentId?: string | null;
+        }>(`/api/payments/status/${encodeURIComponent(intent.paymentRef)}`);
+        if (cancelled) return;
+        setPayStatus(statusRes.status);
+        if (statusRes.status === 'PAID' && autoSubmittedRef.current !== intent.paymentRef) {
+          autoSubmittedRef.current = intent.paymentRef;
+          await finalizeOrder(intent, 'DIRECT_UPI');
+        }
+      } catch {
+        // retry on next interval
+      }
+    };
+    const interval = setInterval(pollStatus, 2500);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [step, intent, payStatus, finalizeOrder]);
+
+  // Countdown timer for QR expiry
+  useEffect(() => {
+    if (step !== 'payment' || !intent || intent.gatewayMode === 'admin_free' || payStatus !== 'PENDING') {
+      return;
+    }
+    const timer = setInterval(() => {
+      setSecondsLeft((s) => (s > 0 ? s - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [step, intent, payStatus]);
+
+  // Step 1: Validate everything server-side and open the payment screen (NO order created yet!)
   const handleProceedToPay = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
@@ -216,32 +346,17 @@ export function CartCheckoutPage() {
       return;
     }
 
-    if (!directUpiReady) {
+    const canProceedWithoutGateway = isAdmin && estimatedPayable === 0;
+    if (!gatewayReady && !canProceedWithoutGateway) {
       setError(
-        'Direct UPI is not configured yet. Add MERCHANT_UPI_ID and MERCHANT_UPI_NAME in Settings → Secrets to accept payments.'
+        'Payment gateway is not configured yet. Add RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET (for auto-verified QR) or MERCHANT_UPI_ID in Settings → Secrets.'
       );
-      return;
-    }
-
-    const { payload: addressPayload, error: addrErr } = buildAddressPayload();
-    if (addrErr) {
-      setError(addrErr);
       return;
     }
 
     setSubmitting(true);
     try {
-      const res = await apiFetch<UpiIntentResponse>('/api/payments/upi-intent', {
-        method: 'POST',
-        body: JSON.stringify({
-          fulfillmentType: fulfillment,
-          useLoyaltyPoints: useLoyaltyPoints && maxLoyaltyDiscount > 0,
-          address: addressPayload,
-        }),
-      });
-      setIntent(res);
-      setUtr('');
-      setPaidConfirmed(false);
+      await createPaymentIntent();
       setStep('payment');
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch (err) {
@@ -251,46 +366,78 @@ export function CartCheckoutPage() {
     }
   };
 
-  // Step 2: Create the order ONLY after customer completes UPI payment & provides valid 12-digit UTR
-  const handleConfirmPaidOrder = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError('');
+  const handleManualCheckStatus = async () => {
     if (!intent) return;
-
-    const cleanedUtr = utr.trim();
-    if (!/^\d{12}$/.test(cleanedUtr)) {
-      setError('Enter the exact 12-digit numeric UTR / reference number from your UPI app.');
-      return;
-    }
-
-    const { payload: addressPayload, error: addrErr } = buildAddressPayload();
-    if (addrErr) {
-      setError(addrErr);
-      return;
-    }
-
-    setSubmitting(true);
+    setCheckingStatus(true);
+    setError('');
     try {
-      const res = await apiFetch<{ order: Order }>('/api/orders/checkout', {
-        method: 'POST',
-        body: JSON.stringify({
-          fulfillmentType: fulfillment,
-          paymentMethod: 'DIRECT_UPI',
-          utr: cleanedUtr,
-          paymentRef: intent.paymentRef,
-          contactlessDelivery: contactless,
-          useLoyaltyPoints: useLoyaltyPoints && maxLoyaltyDiscount > 0,
-          scheduledFor: scheduledFor || undefined,
-          address: addressPayload,
-        }),
-      });
-      await Promise.all([refreshCart(), useLoyaltyPoints ? refreshUser() : Promise.resolve()]);
-      toast(`Payment submitted! Order ${res.order.orderNumber} received.`, 'success');
-      navigate(`/orders/${res.order.id}`);
+      const statusRes = await apiFetch<{
+        status: 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED';
+      }>(`/api/payments/status/${encodeURIComponent(intent.paymentRef)}`);
+      setPayStatus(statusRes.status);
+      if (statusRes.status === 'PAID' && autoSubmittedRef.current !== intent.paymentRef) {
+        autoSubmittedRef.current = intent.paymentRef;
+        await finalizeOrder(intent, 'DIRECT_UPI');
+      } else if (statusRes.status === 'PENDING') {
+        toast('Still waiting for bank/gateway confirmation.', 'info');
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to place order after payment.');
+      setError(err instanceof Error ? err.message : 'Unable to check payment status.');
     } finally {
-      setSubmitting(false);
+      setCheckingStatus(false);
+    }
+  };
+
+  const handleApplyAdminCouponOnPayment = async () => {
+    setApplyingAdminCoupon(true);
+    setError('');
+    try {
+      await apiFetch('/api/cart/coupon', {
+        method: 'POST',
+        body: JSON.stringify({ code: 'ADMIN100' }),
+      });
+      await refreshCart(fulfillment);
+      await createPaymentIntent();
+      toast('ADMIN100 applied — order total is now ₹0!', 'success');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to apply ADMIN100 coupon.');
+    } finally {
+      setApplyingAdminCoupon(false);
+    }
+  };
+
+  const handleRemoveAdminCouponOnPayment = async () => {
+    setApplyingAdminCoupon(true);
+    setError('');
+    try {
+      await apiFetch('/api/cart/coupon', { method: 'DELETE' });
+      await refreshCart(fulfillment);
+      await createPaymentIntent();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to remove coupon.');
+    } finally {
+      setApplyingAdminCoupon(false);
+    }
+  };
+
+  const handleAdminSimulatePaid = async () => {
+    if (!intent) return;
+    setSimulatingPaid(true);
+    setError('');
+    try {
+      await apiFetch('/api/payments/admin-confirm', {
+        method: 'POST',
+        body: JSON.stringify({ paymentRef: intent.paymentRef }),
+      });
+      setPayStatus('PAID');
+      if (autoSubmittedRef.current !== intent.paymentRef) {
+        autoSubmittedRef.current = intent.paymentRef;
+        await finalizeOrder(intent, 'DIRECT_UPI');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to confirm test payment.');
+    } finally {
+      setSimulatingPaid(false);
     }
   };
 
@@ -313,16 +460,22 @@ export function CartCheckoutPage() {
   }
 
   // =========================================================================
-  // STEP 2: DEDICATED PAYMENT-FIRST UPI SCREEN
+  // STEP 2: AUTO-VERIFIED PAYMENT SCREEN (NO UTR INPUT) + ADMIN100 COUPON
   // =========================================================================
   if (step === 'payment' && intent) {
-    const upiUri = buildUpiUri({
-      merchantId: intent.merchantId,
-      merchantName: intent.merchantName,
-      amount: intent.payableAmount,
-      note: intent.paymentRef,
-    });
-    const utrValid = /^\d{12}$/.test(utr.trim());
+    const isAdminFree = intent.gatewayMode === 'admin_free' || intent.payableAmount === 0;
+    const upiUri =
+      intent.upiUri ||
+      (intent.merchantId
+        ? buildUpiUri({
+            merchantId: intent.merchantId,
+            merchantName: intent.merchantName,
+            amount: intent.payableAmount,
+            note: intent.paymentRef,
+          })
+        : '');
+    const mins = Math.floor(secondsLeft / 60);
+    const secs = String(secondsLeft % 60).padStart(2, '0');
 
     return (
       <div className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
@@ -344,21 +497,22 @@ export function CartCheckoutPage() {
           </span>
           <span className="text-zinc-300 dark:text-zinc-700">—</span>
           <span className="inline-flex items-center gap-1.5 text-[#D9480F] font-semibold">
-            <Lock className="w-3.5 h-3.5" /> 2. Pay via UPI
+            <Lock className="w-3.5 h-3.5" /> 2. Payment
           </span>
           <span className="text-zinc-300 dark:text-zinc-700">—</span>
-          <span className="text-zinc-400">3. Order Confirmed</span>
+          <span className={payStatus === 'PAID' ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-zinc-400'}>
+            3. Order Confirmed
+          </span>
         </div>
 
-        <form
-          onSubmit={handleConfirmPaidOrder}
-          className="p-6 sm:p-8 rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-6 shadow-sm"
-        >
+        <div className="p-6 sm:p-8 rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-6 shadow-sm">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-zinc-100 dark:border-zinc-800">
             <div>
-              <h1 className="font-display text-2xl font-bold">Complete UPI Payment</h1>
+              <h1 className="font-display text-2xl font-bold">
+                {isAdminFree ? 'Admin Free Checkout' : 'Scan & Pay via UPI'}
+              </h1>
               <p className="text-xs text-zinc-500 mt-0.5">
-                {intent.restaurantName} · Payment Ref:{' '}
+                {intent.restaurantName} · Ref:{' '}
                 <span className="font-mono font-semibold text-zinc-800 dark:text-zinc-200">
                   {intent.paymentRef}
                 </span>
@@ -372,87 +526,207 @@ export function CartCheckoutPage() {
             </div>
           </div>
 
-          <div className="p-3.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
-            <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-amber-700 dark:text-amber-400" />
-            <span>
-              Your order is <strong>not placed yet</strong>. Scan the QR code or pay via any UPI app (GPay, PhonePe, Paytm, BHIM), then enter your 12-digit UTR number below to confirm and place your order.
-            </span>
-          </div>
-
-          <div className="flex flex-col sm:flex-row gap-6 items-center sm:items-start">
-            <UpiQrPreview
-              merchantId={intent.merchantId}
-              merchantName={intent.merchantName}
-              amount={intent.payableAmount}
-              note={intent.paymentRef}
-              size={196}
-            />
-
-            <div className="flex-1 w-full space-y-4 min-w-0">
-              <div className="space-y-1">
-                <p className="text-xs text-zinc-500">Pay to Merchant UPI ID</p>
-                <div className="flex items-center gap-2">
-                  <span className="font-mono text-sm font-semibold text-zinc-900 dark:text-white truncate">
-                    {intent.merchantId}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        await navigator.clipboard.writeText(intent.merchantId);
-                      } catch {
-                        // ignore
-                      }
-                      toast('UPI ID copied', 'success');
-                    }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 shrink-0"
-                  >
-                    <Copy className="w-3 h-3" /> Copy
-                  </button>
-                </div>
-                <p className="text-xs text-zinc-500">Payee: {intent.merchantName}</p>
-              </div>
-
-              <a
-                href={upiUri}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#D9480F] border border-[#D9480F] rounded-lg hover:bg-[#D9480F]/5 transition-colors"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-                Open in UPI app
-              </a>
-
-              <div className="space-y-2 pt-3 border-t border-zinc-100 dark:border-zinc-800">
-                <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-                  Enter 12-digit UTR / Transaction Reference Number *
-                </label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={12}
-                  required
-                  value={utr}
-                  onChange={(e) => setUtr(e.target.value.replace(/\D/g, ''))}
-                  placeholder="e.g. 432198765432"
-                  className="w-full px-3.5 py-2.5 text-sm font-mono tracking-wider rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 focus:outline-none focus:ring-2 focus:ring-[#D9480F]/40"
-                />
+          {/* Exclusive Admin Coupon Panel on Payment Page */}
+          {isAdmin && (
+            <div className="p-4 rounded-xl bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
+                  <Tag className="w-3.5 h-3.5 text-[#D9480F]" />
+                  Admin Coupon — <span className="font-mono">ADMIN100</span>
+                </p>
                 <p className="text-[11px] text-zinc-500">
-                  Find the 12-digit UTR / UPI Ref ID in your payment app receipt after transferring {formatINR(intent.payableAmount)}.
+                  Super Admin exclusive: waives subtotal, delivery, packaging, platform fees, and GST so you can place test orders at ₹0.
                 </p>
               </div>
-
-              <label className="flex items-start gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={paidConfirmed}
-                  onChange={(e) => setPaidConfirmed(e.target.checked)}
-                  className="mt-0.5 accent-[#D9480F]"
-                />
-                <span>
-                  I have paid <strong>{formatINR(intent.payableAmount)}</strong> via UPI and verified the 12-digit UTR above.
-                </span>
-              </label>
+              {intent.couponCode === 'ADMIN100' || isAdminFree ? (
+                <button
+                  type="button"
+                  disabled={applyingAdminCoupon || !gatewayReady}
+                  onClick={handleRemoveAdminCouponOnPayment}
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 whitespace-nowrap"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  {applyingAdminCoupon ? 'Updating…' : 'Remove ADMIN100'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={applyingAdminCoupon}
+                  onClick={handleApplyAdminCouponOnPayment}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-zinc-900 dark:bg-zinc-100 dark:text-zinc-900 hover:opacity-90 disabled:opacity-60 rounded-lg whitespace-nowrap"
+                >
+                  <Tag className="w-3.5 h-3.5" />
+                  {applyingAdminCoupon ? 'Applying…' : 'Apply ADMIN100 (₹0)'}
+                </button>
+              )}
             </div>
-          </div>
+          )}
+
+          {/* Free Admin Order Ready View */}
+          {isAdminFree ? (
+            <div className="p-6 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-center space-y-4">
+              <CheckCircle2 className="w-10 h-10 text-emerald-600 dark:text-emerald-400 mx-auto" />
+              <div className="space-y-1">
+                <p className="font-display text-lg font-semibold text-emerald-950 dark:text-emerald-100">
+                  100% waived with {intent.couponCode || 'ADMIN100'}
+                </p>
+                <p className="text-xs text-emerald-800/80 dark:text-emerald-200/80">
+                  No QR payment required. Click below to confirm your order immediately as paid (₹0).
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => finalizeOrder(intent, 'ADMIN_COUPON')}
+                className="px-6 py-3 text-sm font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] disabled:opacity-60 rounded-lg transition-colors"
+              >
+                {submitting ? 'Placing Order…' : 'Place Free Admin Order · ₹0'}
+              </button>
+            </div>
+          ) : payStatus === 'PAID' ? (
+            <div className="p-6 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-center space-y-2">
+              <CheckCircle2 className="w-10 h-10 text-emerald-600 dark:text-emerald-400 mx-auto" />
+              <p className="font-display text-lg font-semibold text-emerald-950 dark:text-emerald-100">
+                Payment verified automatically!
+              </p>
+              <p className="text-xs text-emerald-800/80 dark:text-emerald-200/80 inline-flex items-center gap-1.5">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                {submitting ? 'Placing your order and opening live tracking…' : 'Redirecting…'}
+              </p>
+            </div>
+          ) : (
+            <>
+              {/* Auto-verification status strip */}
+              <div
+                className={`p-3.5 rounded-lg border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                  payStatus === 'EXPIRED'
+                    ? 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900 text-red-900 dark:text-red-200'
+                    : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+                }`}
+              >
+                <div className="flex items-start gap-2.5">
+                  {payStatus === 'EXPIRED' ? (
+                    <Clock className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                  ) : (
+                    <Loader2 className="w-4 h-4 shrink-0 mt-0.5 text-amber-700 dark:text-amber-400 animate-spin" />
+                  )}
+                  <span>
+                    {payStatus === 'EXPIRED' ? (
+                      'This payment QR expired. Generate a fresh QR to continue.'
+                    ) : intent.gatewayMode === 'razorpay' ? (
+                      <>
+                        <strong>Waiting for automatic confirmation…</strong> No transaction number needed — once you pay via any UPI app, your order proceeds automatically.
+                      </>
+                    ) : (
+                      <>
+                        <strong>Waiting for payment confirmation…</strong> No UTR input needed. For instant bank auto-detection, add <span className="font-mono">RAZORPAY_KEY_ID</span> &amp; <span className="font-mono">RAZORPAY_KEY_SECRET</span> in Settings → Secrets.
+                      </>
+                    )}
+                  </span>
+                </div>
+                {payStatus === 'PENDING' && (
+                  <span className="font-mono text-xs font-semibold whitespace-nowrap shrink-0">
+                    {mins}:{secs}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-6 items-center sm:items-start">
+                <UpiQrPreview
+                  merchantId={intent.merchantId}
+                  merchantName={intent.merchantName}
+                  amount={intent.payableAmount}
+                  note={intent.paymentRef}
+                  size={200}
+                  qrImageUrl={intent.qrImageUrl}
+                />
+
+                <div className="flex-1 w-full space-y-4 min-w-0">
+                  {intent.gatewayMode === 'razorpay' ? (
+                    <div className="space-y-1">
+                      <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
+                        <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                        Dynamic single-use UPI QR
+                      </p>
+                      <p className="text-xs text-zinc-500">
+                        Scan with Google Pay, PhonePe, Paytm, BHIM, or any UPI app. We detect the payment automatically via webhook &amp; live status check — do not close this tab.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      <p className="text-xs text-zinc-500">Pay to Merchant UPI ID</p>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-sm font-semibold text-zinc-900 dark:text-white truncate">
+                          {intent.merchantId}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(intent.merchantId);
+                            } catch {
+                              // ignore
+                            }
+                            toast('UPI ID copied', 'success');
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 shrink-0"
+                        >
+                          <Copy className="w-3 h-3" /> Copy
+                        </button>
+                      </div>
+                      <p className="text-xs text-zinc-500">Payee: {intent.merchantName}</p>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    {upiUri && (
+                      <a
+                        href={upiUri}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#D9480F] border border-[#D9480F] rounded-lg hover:bg-[#D9480F]/5 transition-colors"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        Open in UPI app
+                      </a>
+                    )}
+                    {payStatus === 'EXPIRED' ? (
+                      <button
+                        type="button"
+                        onClick={() => createPaymentIntent().catch((err) => setError(err.message))}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] rounded-lg"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Generate fresh QR
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={checkingStatus}
+                        onClick={handleManualCheckStatus}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium border border-zinc-200 dark:border-zinc-700 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-60"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${checkingStatus ? 'animate-spin' : ''}`} />
+                        {checkingStatus ? 'Checking…' : 'Check status now'}
+                      </button>
+                    )}
+                  </div>
+
+                  {isAdmin && intent.gatewayMode === 'direct_upi' && payStatus === 'PENDING' && (
+                    <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800">
+                      <button
+                        type="button"
+                        disabled={simulatingPaid || submitting}
+                        onClick={handleAdminSimulatePaid}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700 rounded-lg hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-60"
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        {simulatingPaid ? 'Confirming…' : 'Admin test: Mark payment verified'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
 
           {error && (
             <p className="text-xs text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
@@ -471,17 +745,13 @@ export function CartCheckoutPage() {
             >
               Cancel / Edit Cart
             </button>
-            <button
-              type="submit"
-              disabled={submitting || !utrValid || !paidConfirmed}
-              className="px-6 py-3 text-sm font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] disabled:bg-zinc-300 dark:disabled:bg-zinc-700 disabled:cursor-not-allowed rounded-lg transition-colors"
-            >
-              {submitting
-                ? 'Confirming & Placing Order...'
-                : `Confirm Payment & Place Order · ${formatINR(intent.payableAmount)}`}
-            </button>
+            <p className="text-[11px] text-zinc-500">
+              {isAdminFree
+                ? 'Admin ₹0 checkout bypasses QR payment.'
+                : 'Proceeds automatically as soon as payment is confirmed.'}
+            </p>
           </div>
-        </form>
+        </div>
       </div>
     );
   }
@@ -704,9 +974,13 @@ export function CartCheckoutPage() {
                 UPI — Scan QR or Pay via UPI ID
               </p>
               <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5">
-                {directUpiReady
-                  ? `Pay securely to ${health?.upi.merchantId} on the next step. Your order is placed only after you pay and submit your 12-digit UTR.`
-                  : 'Merchant UPI ID is not configured yet. Add MERCHANT_UPI_ID and MERCHANT_UPI_NAME in Settings → Secrets to enable checkout.'}
+                {razorpayReady
+                  ? 'Scan the dynamic QR on the next step — payment is verified automatically with no transaction number required.'
+                  : directUpiReady
+                  ? `Pay securely to ${health?.upi.merchantId} on the next step — no UTR input required.`
+                  : isAdmin
+                  ? 'Add RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET (recommended) or MERCHANT_UPI_ID in Secrets, or apply ADMIN100 to test at ₹0.'
+                  : 'Payment gateway is not configured yet. Add RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET or MERCHANT_UPI_ID in Settings → Secrets.'}
               </p>
             </div>
           </label>
@@ -827,18 +1101,30 @@ export function CartCheckoutPage() {
               </div>
             )}
 
-            {!cart.couponCode && availableCoupons.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {availableCoupons.slice(0, 3).map((c) => (
+            {!cart.couponCode && (availableCoupons.length > 0 || isAdmin) && (
+              <div className="flex flex-wrap gap-2">
+                {isAdmin && (
                   <button
-                    key={c.code}
                     type="button"
-                    onClick={() => applyCoupon(c.code)}
-                    className="text-[11px] font-mono text-[#D9480F] hover:underline"
+                    onClick={() => applyCoupon('ADMIN100')}
+                    className="text-[11px] font-mono font-semibold text-emerald-700 dark:text-emerald-400 hover:underline"
                   >
-                    Use {c.code}
+                    Use ADMIN100 (₹0)
                   </button>
-                ))}
+                )}
+                {availableCoupons
+                  .filter((c) => c.code !== 'ADMIN100')
+                  .slice(0, 3)
+                  .map((c) => (
+                    <button
+                      key={c.code}
+                      type="button"
+                      onClick={() => applyCoupon(c.code)}
+                      className="text-[11px] font-mono text-[#D9480F] hover:underline"
+                    >
+                      Use {c.code}
+                    </button>
+                  ))}
               </div>
             )}
           </div>
@@ -935,7 +1221,7 @@ export function CartCheckoutPage() {
             disabled={
               submitting ||
               (fulfillment === 'DELIVERY' && !cart.serviceable) ||
-              (Boolean(user) && paymentMethod === 'DIRECT_UPI' && !directUpiReady)
+              (Boolean(user) && paymentMethod === 'DIRECT_UPI' && !gatewayReady && !(isAdmin && estimatedPayable === 0))
             }
             className="w-full py-3 px-4 text-sm font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] disabled:bg-zinc-300 dark:disabled:bg-zinc-700 disabled:cursor-not-allowed rounded-lg transition-colors"
           >
@@ -947,14 +1233,18 @@ export function CartCheckoutPage() {
               ? 'Sign in to proceed'
               : paymentMethod === 'COD'
               ? `Place COD Order · ${formatINR(estimatedPayable)}`
-              : !directUpiReady
-              ? 'UPI setup required in Secrets'
+              : isAdmin && estimatedPayable === 0
+              ? 'Proceed to Free Admin Order · ₹0'
+              : !gatewayReady
+              ? 'Payment setup required in Secrets'
               : `Proceed to Pay · ${formatINR(estimatedPayable)}`}
           </button>
           <p className="text-[11px] text-center text-zinc-500">
             {paymentMethod === 'COD'
               ? 'Please keep exact change ready at delivery handover.'
-              : 'No order is created until you pay via UPI and submit your 12-digit UTR.'}
+              : isAdmin && estimatedPayable === 0
+              ? 'Admin coupon applied — complete order at ₹0 without scanning QR.'
+              : 'Payment is verified automatically once completed — no UTR number needed.'}
           </p>
         </div>
       </div>
