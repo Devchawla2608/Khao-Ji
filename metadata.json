@@ -1,0 +1,6 @@
+{
+  "name": "Khao Ji",
+  "description": "Local food discovery and delivery platform built with React, Express, MongoDB/Mongoose, and Google Maps Platform.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
