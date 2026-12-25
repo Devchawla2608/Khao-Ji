@@ -7,7 +7,7 @@ import {
   useMap,
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
-import { MapPin, Search } from 'lucide-react';
+import { MapPin, Search, X } from 'lucide-react';
 import type { Restaurant } from '../lib/types';
 import { formatINR } from '../lib/api';
 
@@ -292,17 +292,57 @@ export function OrderRouteMap({
 function PlaceAutocompleteInner({
   placeholder = 'Search street, area, or landmark...',
   onSelectPlace,
+  externalValue,
 }: {
   placeholder?: string;
   onSelectPlace: (place: { label: string; lat: number; lng: number }) => void;
+  externalValue?: string;
 }) {
   const placesLib = useMapsLibrary('places');
-  const [input, setInput] = useState('');
+  const [input, setInput] = useState(externalValue || '');
   const [suggestions, setSuggestions] = useState<any[]>([]);
   const [open, setOpen] = useState(false);
   const [error, setError] = useState('');
+  const containerRef = useRef<HTMLDivElement>(null);
   const sessionTokenRef = useRef<any>(null);
   const lastFetchedRef = useRef<string>('');
+
+  // Sync external updates (e.g., from Detect GPS button) without re-opening dropdown
+  useEffect(() => {
+    if (typeof externalValue === 'string' && externalValue !== lastFetchedRef.current) {
+      setInput(externalValue);
+      lastFetchedRef.current = externalValue;
+      setSuggestions([]);
+      setOpen(false);
+      setError('');
+    }
+  }, [externalValue]);
+
+  // Close and clear dropdown suggestions when clicking outside or pressing Escape
+  useEffect(() => {
+    const handleOutsideClick = (event: MouseEvent | TouchEvent) => {
+      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+        setOpen(false);
+        setSuggestions([]);
+        setError('');
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpen(false);
+        setSuggestions([]);
+        setError('');
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('touchstart', handleOutsideClick);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('touchstart', handleOutsideClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, []);
 
   useEffect(() => {
     const trimmed = input.trim();
@@ -353,6 +393,7 @@ function PlaceAutocompleteInner({
       const loc = place.location;
       if (loc) {
         const label = place.formattedAddress || place.displayName || pred.text?.text || input;
+        lastFetchedRef.current = label;
         setInput(label);
         setOpen(false);
         setSuggestions([]);
@@ -368,7 +409,7 @@ function PlaceAutocompleteInner({
   };
 
   return (
-    <div className="relative w-full">
+    <div ref={containerRef} className="relative w-full">
       <div className="relative flex items-center">
         <Search className="w-4 h-4 text-zinc-400 absolute left-3 pointer-events-none" />
         <input
@@ -377,8 +418,24 @@ function PlaceAutocompleteInner({
           onChange={(e) => setInput(e.target.value)}
           onFocus={() => suggestions.length > 0 && setOpen(true)}
           placeholder={placeholder}
-          className="w-full pl-9 pr-3 py-2.5 text-sm rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#D9480F]"
+          className="w-full pl-9 pr-8 py-2.5 text-sm rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#D9480F]"
         />
+        {input && (
+          <button
+            type="button"
+            aria-label="Clear address search"
+            onClick={() => {
+              setInput('');
+              lastFetchedRef.current = '';
+              setSuggestions([]);
+              setOpen(false);
+              setError('');
+            }}
+            className="absolute right-2.5 p-0.5 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        )}
       </div>
       {error && <p className="mt-1 text-xs text-red-600 dark:text-red-400">{error}</p>}
       {open && suggestions.length > 0 && (
@@ -403,12 +460,14 @@ function PlaceAutocompleteInner({
 export function PlaceAutocompleteInput(props: {
   placeholder?: string;
   onSelectPlace: (place: { label: string; lat: number; lng: number }) => void;
+  externalValue?: string;
 }) {
   if (!MAPS_KEY_AVAILABLE) {
     return (
       <input
         type="text"
         disabled
+        value={props.externalValue || ''}
         placeholder="Configure VITE_GOOGLE_MAPS_API_KEY for address search"
         className="w-full px-3 py-2.5 text-sm rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-800 text-zinc-500 cursor-not-allowed"
       />

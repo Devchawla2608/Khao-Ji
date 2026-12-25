@@ -1025,6 +1025,87 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+// Reverse-geocode GPS coordinates into a human-readable street/area/city label
+app.get('/api/geo/reverse', createRateLimiter({ name: 'geo-reverse', windowMs: 60_000, max: 30 }), async (req, res) => {
+  const lat = Number(req.query.lat);
+  const lng = Number(req.query.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    res.status(400).json({ error: 'Valid lat and lng query parameters are required.' });
+    return;
+  }
+
+  const fallbackLabel = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(lat.toFixed(6))}&lon=${encodeURIComponent(lng.toFixed(6))}&addressdetails=1&zoom=18`;
+    const upstream = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'KhaoJi-FoodDelivery/1.0',
+        Accept: 'application/json',
+      },
+    });
+    clearTimeout(timeout);
+
+    if (!upstream.ok) {
+      res.json({
+        label: fallbackLabel,
+        street: '',
+        houseNumber: '',
+        landmark: '',
+        city: APP_CONFIG.cityName,
+        state: APP_CONFIG.stateName,
+        pincode: '',
+        formattedAddress: fallbackLabel,
+      });
+      return;
+    }
+
+    const data: any = await upstream.json().catch(() => ({}));
+    const addr = data?.address || {};
+    const houseNumber = String(addr.house_number || '').trim();
+    const road = String(addr.road || addr.pedestrian || addr.residential || '').trim();
+    const neighbourhood = String(
+      addr.neighbourhood || addr.suburb || addr.quarter || addr.hamlet || addr.village || ''
+    ).trim();
+    const city = String(
+      addr.city || addr.town || addr.county || addr.state_district || APP_CONFIG.cityName
+    ).trim();
+    const state = String(addr.state || APP_CONFIG.stateName).trim();
+    const pincode = String(addr.postcode || '').trim();
+    const landmark = String(addr.amenity || addr.building || addr.shop || '').trim();
+
+    const streetParts = [road, neighbourhood].filter(Boolean);
+    const street = streetParts.join(', ') || neighbourhood || city;
+    const labelParts = [road || neighbourhood, city].filter(Boolean);
+    const label = labelParts.join(', ') || String(data?.display_name || fallbackLabel).split(',').slice(0, 2).join(',').trim();
+    const formattedAddress = String(data?.display_name || [houseNumber, street, city, state, pincode].filter(Boolean).join(', ')).trim();
+
+    res.json({
+      label: label || fallbackLabel,
+      houseNumber,
+      street,
+      landmark,
+      city,
+      state,
+      pincode,
+      formattedAddress: formattedAddress || fallbackLabel,
+    });
+  } catch {
+    res.json({
+      label: fallbackLabel,
+      street: '',
+      houseNumber: '',
+      landmark: '',
+      city: APP_CONFIG.cityName,
+      state: APP_CONFIG.stateName,
+      pincode: '',
+      formattedAddress: fallbackLabel,
+    });
+  }
+});
+
 // =========================================================================
 // AUTHENTICATION & ACCOUNT
 // =========================================================================

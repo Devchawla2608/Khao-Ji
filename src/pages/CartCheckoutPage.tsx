@@ -117,6 +117,7 @@ export function CartCheckoutPage() {
   const [upiCollectError, setUpiCollectError] = useState('');
   const [launchingRazorpay, setLaunchingRazorpay] = useState(false);
   const [verifyingRazorpay, setVerifyingRazorpay] = useState(false);
+  const [detectingGps, setDetectingGps] = useState(false);
   const autoSubmittedRef = useRef<string | null>(null);
 
   // Manual address form for checkout
@@ -205,12 +206,22 @@ export function CartCheckoutPage() {
         error: 'Enter recipient name, valid 10-digit Indian mobile number, house number, and street.',
       };
     }
+    const cleanStreet = addrStreet.trim();
+    const labelAlreadyIncluded =
+      location.label && cleanStreet.toLowerCase().includes(location.label.toLowerCase());
+    const fullAddress = [
+      addrHouse.trim(),
+      cleanStreet,
+      !labelAlreadyIncluded ? location.label : '',
+    ]
+      .filter(Boolean)
+      .join(', ');
     return {
       payload: {
         label: 'Home',
         recipientName: addrName.trim(),
         phone: addrPhone.trim(),
-        fullAddress: `${addrHouse.trim()}, ${addrStreet.trim()}, ${location.label}`,
+        fullAddress,
         landmark: addrLandmark.trim(),
         deliveryInstructions: addrInstructions.trim(),
         lat: location.lat,
@@ -218,6 +229,28 @@ export function CartCheckoutPage() {
       },
       error: '',
     };
+  };
+
+  const handleDetectGps = async () => {
+    if (detectingGps) return;
+    setDetectingGps(true);
+    setError('');
+    try {
+      const detected = await detectGpsLocation();
+      if (!detected) return;
+      // Switch to the manual address form so the user can see and edit their filled location
+      setSelectedAddressId('');
+      const streetText = detected.street || detected.formattedAddress || detected.label;
+      if (streetText) setAddrStreet(streetText);
+      if (detected.houseNumber) setAddrHouse(detected.houseNumber);
+      if (detected.landmark) setAddrLandmark(detected.landmark);
+      if (user) {
+        setAddrName((n) => n || user.name || '');
+        setAddrPhone((p) => p || user.phone || '');
+      }
+    } finally {
+      setDetectingGps(false);
+    }
   };
 
   const createPaymentIntent = useCallback(async () => {
@@ -453,6 +486,9 @@ export function CartCheckoutPage() {
         );
         setPayStatus('PENDING');
 
+        const trimmedVpa = payerUpiId.trim();
+        const hasValidVpa = /^[a-zA-Z0-9._-]{2,}@[a-zA-Z]{2,}$/.test(trimmedVpa);
+
         const rzp = new window.Razorpay({
           key: rzpOrder.keyId,
           amount: rzpOrder.amount,
@@ -460,7 +496,10 @@ export function CartCheckoutPage() {
           name: rzpOrder.merchantName || 'Khao Ji',
           description: `Order from ${rzpOrder.restaurantName} (${rzpOrder.paymentRef})`,
           order_id: rzpOrder.orderId,
-          prefill: rzpOrder.prefill,
+          prefill: {
+            ...rzpOrder.prefill,
+            ...(hasValidVpa ? { vpa: trimmedVpa } : {}),
+          },
           notes: {
             paymentRef: rzpOrder.paymentRef,
             mode: rzpOrder.mode,
@@ -475,6 +514,25 @@ export function CartCheckoutPage() {
             wallet: false,
             emi: false,
             paylater: false,
+          },
+          config: {
+            display: {
+              blocks: {
+                upi_all: {
+                  name: 'Pay using UPI ID or QR',
+                  instruments: [
+                    {
+                      method: 'upi',
+                      flows: ['collect', 'intent', 'qr'],
+                    },
+                  ],
+                },
+              },
+              sequence: ['block.upi_all'],
+              preferences: {
+                show_default_blocks: false,
+              },
+            },
           },
           modal: {
             backdropclose: false,
@@ -587,6 +645,7 @@ export function CartCheckoutPage() {
       addrLandmark,
       addrInstructions,
       location,
+      payerUpiId,
     ]
   );
 
@@ -1040,51 +1099,6 @@ export function CartCheckoutPage() {
                     )}
                   </div>
 
-                  {/* Pay via Customer UPI ID (Razorpay Collect / VPA input) */}
-                  {payStatus === 'PENDING' && (
-                    <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800 space-y-2">
-                      <label
-                        htmlFor="payer-upi-id"
-                        className="block text-xs font-semibold text-zinc-900 dark:text-zinc-100"
-                      >
-                        Or pay using your UPI ID
-                      </label>
-                      <div className="flex flex-col sm:flex-row gap-2">
-                        <input
-                          id="payer-upi-id"
-                          type="text"
-                          value={payerUpiId}
-                          onChange={(e) => {
-                            setPayerUpiId(e.target.value);
-                            if (upiCollectError) setUpiCollectError('');
-                          }}
-                          placeholder="yourname@okaxis (or @ybl, @paytm, @ibl)"
-                          autoComplete="off"
-                          className="flex-1 px-3 py-2 text-xs font-mono rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#D9480F]"
-                        />
-                        <button
-                          type="button"
-                          disabled={upiCollectSending || !payerUpiId.trim()}
-                          onClick={handleSendUpiCollect}
-                          className="px-4 py-2 text-xs font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] disabled:bg-zinc-300 dark:disabled:bg-zinc-700 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0 transition-colors"
-                        >
-                          {upiCollectSending ? 'Sending…' : 'Send UPI request'}
-                        </button>
-                      </div>
-                      {upiCollectError && (
-                        <p className="text-[11px] text-red-700 dark:text-red-400">{upiCollectError}</p>
-                      )}
-                      {upiCollectMsg && (
-                        <p className="text-[11px] text-emerald-700 dark:text-emerald-400">
-                          {upiCollectMsg}
-                        </p>
-                      )}
-                      <p className="text-[11px] text-zinc-500">
-                        Enter your UPI ID to receive a collect request in Google Pay, PhonePe, Paytm, or BHIM (when enabled on your Razorpay account).
-                      </p>
-                    </div>
-                  )}
-
                   {isAdmin && intent.gatewayMode === 'direct_upi' && payStatus === 'PENDING' && (
                     <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800">
                       <button
@@ -1100,6 +1114,68 @@ export function CartCheckoutPage() {
                   )}
                 </div>
               </div>
+              )}
+
+              {/* Always-visible Pay via Customer UPI ID (Razorpay Collect / VPA input + Checkout prefill) */}
+              {payStatus === 'PENDING' && (
+                <div className="pt-4 border-t border-zinc-100 dark:border-zinc-800 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="payer-upi-id"
+                      className="block text-xs font-semibold text-zinc-900 dark:text-zinc-100"
+                    >
+                      Or pay using your UPI ID
+                    </label>
+                    {!(intent.qrImageUrl || intent.merchantId) && (
+                      <button
+                        type="button"
+                        disabled={checkingStatus}
+                        onClick={handleManualCheckStatus}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-medium border border-zinc-200 dark:border-zinc-700 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-60"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${checkingStatus ? 'animate-spin' : ''}`} />
+                        {checkingStatus ? 'Checking…' : 'Check status'}
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      id="payer-upi-id"
+                      type="text"
+                      value={payerUpiId}
+                      onChange={(e) => {
+                        setPayerUpiId(e.target.value);
+                        if (upiCollectError) setUpiCollectError('');
+                      }}
+                      placeholder={
+                        razorpayReady && razorpayMode === 'test'
+                          ? 'success@razorpay (or yourname@okaxis, @ybl)'
+                          : 'yourname@okaxis (or @ybl, @paytm, @ibl)'
+                      }
+                      autoComplete="off"
+                      className="flex-1 px-3 py-2 text-xs font-mono rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#D9480F]"
+                    />
+                    <button
+                      type="button"
+                      disabled={upiCollectSending || !payerUpiId.trim()}
+                      onClick={handleSendUpiCollect}
+                      className="px-4 py-2 text-xs font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] disabled:bg-zinc-300 dark:disabled:bg-zinc-700 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0 transition-colors"
+                    >
+                      {upiCollectSending ? 'Sending…' : 'Send UPI request'}
+                    </button>
+                  </div>
+                  {upiCollectError && (
+                    <p className="text-[11px] text-red-700 dark:text-red-400">{upiCollectError}</p>
+                  )}
+                  {upiCollectMsg && (
+                    <p className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                      {upiCollectMsg}
+                    </p>
+                  )}
+                  <p className="text-[11px] text-zinc-500">
+                    Enter your UPI ID to send a collect request directly to Google Pay, PhonePe, Paytm, or BHIM — or click <strong>Pay via Razorpay UPI</strong> above with your UPI ID prefilled.
+                  </p>
+                </div>
               )}
             </>
           )}
@@ -1216,11 +1292,16 @@ export function CartCheckoutPage() {
               <p className="text-sm font-semibold">Delivery address</p>
               <button
                 type="button"
-                onClick={detectGpsLocation}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#D9480F] hover:underline"
+                disabled={detectingGps}
+                onClick={handleDetectGps}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#D9480F] hover:underline disabled:opacity-60"
               >
-                <LocateFixed className="w-3.5 h-3.5" />
-                Detect GPS
+                {detectingGps ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <LocateFixed className="w-3.5 h-3.5" />
+                )}
+                {detectingGps ? 'Detecting…' : 'Detect GPS'}
               </button>
             </div>
 
@@ -1264,6 +1345,7 @@ export function CartCheckoutPage() {
               <div className="space-y-3">
                 <PlaceAutocompleteInput
                   placeholder="Search street or landmark with Google Maps..."
+                  externalValue={addrStreet}
                   onSelectPlace={(p) => {
                     setLocation({ ...p, source: 'manual' });
                     setAddrStreet(p.label);

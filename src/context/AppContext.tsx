@@ -13,6 +13,13 @@ interface LocationState {
   lat: number;
   lng: number;
   source: 'default' | 'gps' | 'manual';
+  houseNumber?: string;
+  street?: string;
+  landmark?: string;
+  city?: string;
+  state?: string;
+  pincode?: string;
+  formattedAddress?: string;
 }
 
 interface PendingCartAdd {
@@ -46,7 +53,7 @@ interface AppContextValue {
   cancelReplaceCart: () => void;
   location: LocationState;
   setLocation: (loc: LocationState) => void;
-  detectGpsLocation: () => Promise<void>;
+  detectGpsLocation: () => Promise<LocationState | null>;
   favorites: { restaurants: string[]; dishes: string[] };
   toggleFavorite: (targetType: 'RESTAURANT' | 'DISH', targetId: string) => Promise<void>;
   health: HealthInfo | null;
@@ -331,26 +338,74 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [user, navigate, toast]
   );
 
-  const detectGpsLocation = useCallback(async () => {
+  const detectGpsLocation = useCallback(async (): Promise<LocationState | null> => {
     if (!navigator.geolocation) {
       toast('Geolocation is not supported by your browser.', 'error');
-      return;
+      return null;
     }
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setLocation({
-          label: 'Current GPS Location',
-          lat: Number(pos.coords.latitude.toFixed(5)),
-          lng: Number(pos.coords.longitude.toFixed(5)),
-          source: 'gps',
-        });
-        toast('Location updated from GPS', 'success');
-      },
-      () => {
-        toast('Location permission denied. Select your area manually.', 'error');
-      },
-      { enableHighAccuracy: true, timeout: 8000 }
-    );
+
+    return new Promise<LocationState | null>((resolve) => {
+      navigator.geolocation.getCurrentPosition(
+        async (pos) => {
+          const lat = Number(pos.coords.latitude.toFixed(5));
+          const lng = Number(pos.coords.longitude.toFixed(5));
+
+          let detected: LocationState = {
+            label: `${lat.toFixed(4)}, ${lng.toFixed(4)}`,
+            lat,
+            lng,
+            source: 'gps',
+            street: '',
+            formattedAddress: `${lat.toFixed(5)}, ${lng.toFixed(5)}`,
+          };
+
+          // Try server-side reverse geocoding first (works with or without Google Maps Geocoding API key)
+          try {
+            const rev = await apiFetch<{
+              label?: string;
+              houseNumber?: string;
+              street?: string;
+              landmark?: string;
+              city?: string;
+              state?: string;
+              pincode?: string;
+              formattedAddress?: string;
+            }>(`/api/geo/reverse?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`);
+
+            detected = {
+              label: rev.label || detected.label,
+              lat,
+              lng,
+              source: 'gps',
+              houseNumber: rev.houseNumber || '',
+              street: rev.street || rev.label || '',
+              landmark: rev.landmark || '',
+              city: rev.city || '',
+              state: rev.state || '',
+              pincode: rev.pincode || '',
+              formattedAddress: rev.formattedAddress || rev.label || detected.label,
+            };
+          } catch {
+            // Fall back to coordinates if reverse geocoding is unreachable
+          }
+
+          setLocation(detected);
+          toast(`Location detected: ${detected.label}`, 'success');
+          resolve(detected);
+        },
+        (err) => {
+          if (err?.code === 1) {
+            toast('Location permission denied. Allow location access in your browser settings.', 'error');
+          } else if (err?.code === 3) {
+            toast('GPS timed out. Please try again or enter your address manually.', 'error');
+          } else {
+            toast('Could not detect your current location. Enter your address manually.', 'error');
+          }
+          resolve(null);
+        },
+        { enableHighAccuracy: true, timeout: 12000, maximumAge: 60000 }
+      );
+    });
   }, [toast]);
 
   return (
