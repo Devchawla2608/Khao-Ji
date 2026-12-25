@@ -423,8 +423,30 @@ export function OrdersPage({ orderId }: { orderId?: string }) {
             </section>
           )}
 
+        {/* Verified Razorpay UPI Payment Card */}
+        {detail.paymentMethod === 'RAZORPAY_UPI' && detail.paymentStatus === 'PAID' && (
+          <div className="p-5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm text-emerald-900 dark:text-emerald-200">
+            <div className="flex items-start gap-3">
+              <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-700 dark:text-emerald-400 mt-0.5" />
+              <div>
+                <p className="font-semibold flex flex-wrap items-center gap-2">
+                  <span>Razorpay UPI payment verified — {formatINR(detail.pricing.grandTotal)}</span>
+                  {detail.paymentMode === 'test' && (
+                    <span className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide rounded bg-amber-100 dark:bg-amber-900/50 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-700">
+                      Test Mode
+                    </span>
+                  )}
+                </p>
+                <p className="text-xs font-mono mt-0.5 text-emerald-800/80 dark:text-emerald-300/80 break-all">
+                  {detail.razorpayPaymentId ? `Payment ID: ${detail.razorpayPaymentId}` : `Ref: ${detail.utrReference || detail.orderNumber}`}
+                  {detail.razorpayOrderId ? ` · Order ID: ${detail.razorpayOrderId}` : ''}
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
         {/* Auto-Verified UPI Payment Status Card */}
-        {detail.paymentMethod === 'DIRECT_UPI' && detail.status !== 'CANCELLED' && (
+        {(detail.paymentMethod === 'DIRECT_UPI' || (detail.paymentMethod === 'RAZORPAY_UPI' && detail.paymentStatus !== 'PAID')) && detail.status !== 'CANCELLED' && (
           <UpiPaymentCard
             order={detail}
             merchantId={health?.upi?.merchantId || ''}

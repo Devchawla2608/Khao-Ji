@@ -374,7 +374,7 @@ const OrderSchema = new Schema(
     },
     paymentMethod: {
       type: String,
-      enum: ['DIRECT_UPI', 'COD', 'ADMIN_COUPON'],
+      enum: ['RAZORPAY_UPI', 'DIRECT_UPI', 'COD', 'ADMIN_COUPON'],
       required: true,
     },
     paymentStatus: {
@@ -382,6 +382,9 @@ const OrderSchema = new Schema(
       enum: ['PENDING', 'VERIFICATION_PENDING', 'PAID', 'FAILED', 'REFUND_INITIATED', 'REFUNDED'],
       default: 'PENDING',
     },
+    paymentMode: { type: String, enum: ['test', 'live'] },
+    razorpayOrderId: { type: String, sparse: true, unique: true, trim: true },
+    razorpayPaymentId: { type: String, sparse: true, unique: true, trim: true },
     utrReference: { type: String, unique: true, sparse: true, trim: true },
     deliveryOtp: { type: String, select: false },
     deliveryOtpHash: { type: String, select: false },
@@ -397,9 +400,12 @@ OrderSchema.index({ restaurantId: 1, status: 1, createdAt: -1 });
 // 11. payments
 const PaymentSchema = new Schema(
   {
-    orderId: { type: Types.ObjectId, ref: 'Order', required: true, index: true },
-    userId: { type: Types.ObjectId, ref: 'User', required: true },
-    provider: { type: String, enum: ['DIRECT_UPI', 'COD', 'ADMIN_COUPON'], required: true },
+    orderId: { type: Types.ObjectId, ref: 'Order', index: true },
+    orderNumber: { type: String, index: true },
+    paymentRef: { type: String, sparse: true, unique: true, trim: true },
+    userId: { type: Types.ObjectId, ref: 'User', required: true, index: true },
+    provider: { type: String, enum: ['RAZORPAY', 'DIRECT_UPI', 'COD', 'ADMIN_COUPON'], required: true },
+    mode: { type: String, enum: ['test', 'live'], default: 'test' },
     providerOrderId: { type: String, sparse: true, unique: true },
     providerPaymentId: { type: String, sparse: true, unique: true },
     amountPaise: { type: Number, required: true },
@@ -410,7 +416,13 @@ const PaymentSchema = new Schema(
       default: 'CREATED',
     },
     method: { type: String },
+    vpa: { type: String },
+    email: { type: String },
+    contact: { type: String },
+    verifiedVia: { type: String, enum: ['SIGNATURE', 'WEBHOOK', 'POLL', 'ADMIN'] },
+    signatureVerified: { type: Boolean, default: false },
     webhookEventId: { type: String, sparse: true, unique: true },
+    rawEventType: { type: String },
     failureReason: { type: String },
   },
   { timestamps: true, collection: 'payments' }

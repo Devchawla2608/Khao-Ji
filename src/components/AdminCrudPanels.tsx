@@ -828,6 +828,7 @@ export function AdminCrudPanels({
                 className="px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
               >
                 <option value="ALL">All payments</option>
+                <option value="RAZORPAY_UPI">Razorpay UPI</option>
                 <option value="DIRECT_UPI">Direct UPI</option>
               </select>
             </div>

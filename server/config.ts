@@ -47,6 +47,7 @@ export const APP_CONFIG = {
     keyId: process.env.RAZORPAY_KEY_ID?.trim() || '',
     keySecret: process.env.RAZORPAY_KEY_SECRET?.trim() || '',
     webhookSecret: process.env.RAZORPAY_WEBHOOK_SECRET?.trim() || '',
+    modeOverride: process.env.RAZORPAY_MODE?.trim().toLowerCase() || '',
   },
   fees: {
     platformFee: 7,
@@ -62,6 +63,17 @@ export const isDirectUpiConfigured = () =>
 
 export const isRazorpayConfigured = () =>
   Boolean(APP_CONFIG.razorpay.keyId && APP_CONFIG.razorpay.keySecret);
+
+export const isRazorpayWebhookConfigured = () =>
+  Boolean(APP_CONFIG.razorpay.webhookSecret);
+
+export const getRazorpayMode = (): 'test' | 'live' | null => {
+  if (!isRazorpayConfigured()) return null;
+  if (APP_CONFIG.razorpay.modeOverride === 'live') return 'live';
+  if (APP_CONFIG.razorpay.modeOverride === 'test') return 'test';
+  if (APP_CONFIG.razorpay.keyId.startsWith('rzp_live_')) return 'live';
+  return 'test';
+};
 
 export const isEnvAdminConfigured = () =>
   Boolean(

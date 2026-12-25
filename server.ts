@@ -4,7 +4,14 @@ import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 import { z } from 'zod';
-import { APP_CONFIG, isDirectUpiConfigured, isEnvAdminConfigured, isRazorpayConfigured } from './server/config.ts';
+import {
+  APP_CONFIG,
+  getRazorpayMode,
+  isDirectUpiConfigured,
+  isEnvAdminConfigured,
+  isRazorpayConfigured,
+  isRazorpayWebhookConfigured,
+} from './server/config.ts';
 import { connectMongo, getMongoStatus } from './server/db/connect.ts';
 import { COLLECTION_NAMES } from './server/models/index.ts';
 import { POPULAR_CUISINES } from './server/db/seedData.ts';
@@ -109,12 +116,67 @@ app.set('trust proxy', 1);
 // =========================================================================
 // AUTOMATED UPI PAYMENT SESSIONS & RAZORPAY WEBHOOK
 // =========================================================================
+interface RazorpayCheckoutSnapshot {
+  ownerKey: string;
+  userName: string;
+  userPhone?: string;
+  userRole: string;
+  fulfillmentType: 'DELIVERY' | 'TAKEAWAY';
+  contactlessDelivery: boolean;
+  scheduledFor?: string;
+  useLoyaltyPoints: boolean;
+  loyaltyDiscount: number;
+  address?: {
+    label: string;
+    recipientName: string;
+    phone: string;
+    fullAddress: string;
+    landmark: string;
+    deliveryInstructions: string;
+    lat: number;
+    lng: number;
+  };
+  restaurant: {
+    id: string;
+    name: string;
+    slug: string;
+    avgPrepTimeMins: number;
+    address: { line1: string; city: string };
+    location: { type: 'Point'; coordinates: [number, number] };
+  };
+  items: {
+    foodItemId: string;
+    name: string;
+    isVeg: boolean;
+    unitPrice: number;
+    quantity: number;
+    selectedCustomizations: { groupName: string; label: string; priceDelta: number }[];
+    specialInstructions: string;
+  }[];
+  couponCode?: string | null;
+  pricing: {
+    subtotal: number;
+    packagingFee: number;
+    deliveryFee: number;
+    platformFee: number;
+    rainFee?: number;
+    otherCharges?: number;
+    otherChargesLabel?: string;
+    taxAmount: number;
+    discountAmount: number;
+    grandTotal: number;
+  };
+}
+
 interface UpiPaymentSession {
   paymentRef: string;
   userId: string;
   amount: number;
+  amountPaise: number;
+  currency: string;
   status: 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED';
   gatewayMode: 'razorpay' | 'direct_upi' | 'admin_free';
+  paymentMode?: 'test' | 'live';
   razorpayQrId?: string;
   razorpayOrderId?: string;
   razorpayPaymentId?: string;
@@ -124,9 +186,13 @@ interface UpiPaymentSession {
   upiUri: string;
   gatewayPaymentId?: string;
   verifiedAt?: string;
+  verifiedVia?: 'SIGNATURE' | 'WEBHOOK' | 'POLL' | 'ADMIN';
+  failureReason?: string;
   expiresAt: number;
   consumedOrderId?: string;
+  confirmPromise?: Promise<any>;
   couponCode?: string | null;
+  checkoutSnapshot?: RazorpayCheckoutSnapshot;
 }
 
 const upiSessions = new Map<string, UpiPaymentSession>();
@@ -215,28 +281,289 @@ async function checkRazorpayQrPayment(
   return { paid: true, paymentId: String(refId) };
 }
 
+function verifyRazorpayCheckoutSignature(
+  razorpayOrderId: string,
+  razorpayPaymentId: string,
+  signature: string
+): boolean {
+  const secret = APP_CONFIG.razorpay.keySecret;
+  if (!secret || !razorpayOrderId || !razorpayPaymentId || !signature) return false;
+  const expectedHex = crypto
+    .createHmac('sha256', secret)
+    .update(`${razorpayOrderId}|${razorpayPaymentId}`)
+    .digest('hex');
+  const expectedBuf = Buffer.from(expectedHex, 'utf8');
+  const receivedBuf = Buffer.from(signature.trim(), 'utf8');
+  if (expectedBuf.length !== receivedBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, receivedBuf);
+}
+
+async function createRazorpayOrder(params: {
+  paymentRef: string;
+  amountPaise: number;
+  currency?: string;
+  notes?: Record<string, string>;
+}): Promise<{ orderId: string; amount: number; currency: string; status: string }> {
+  const res = await fetch('https://api.razorpay.com/v1/orders', {
+    method: 'POST',
+    headers: {
+      Authorization: razorpayAuthHeader(),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      amount: params.amountPaise,
+      currency: params.currency || 'INR',
+      receipt: params.paymentRef.slice(0, 40),
+      payment_capture: 1,
+      notes: {
+        paymentRef: params.paymentRef,
+        ...(params.notes || {}),
+      },
+    }),
+  });
+  const data: any = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.id) {
+    throw new Error(data?.error?.description || 'Failed to create Razorpay order.');
+  }
+  return {
+    orderId: String(data.id),
+    amount: Number(data.amount),
+    currency: String(data.currency || 'INR'),
+    status: String(data.status || 'created'),
+  };
+}
+
+async function fetchRazorpayPaymentDetails(paymentId: string): Promise<{
+  ok: boolean;
+  status?: string;
+  orderId?: string;
+  amount?: number;
+  currency?: string;
+  method?: string;
+  vpa?: string;
+  email?: string;
+  contact?: string;
+  rrn?: string;
+  errorDescription?: string;
+}> {
+  const res = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`, {
+    headers: { Authorization: razorpayAuthHeader() },
+  });
+  if (!res.ok) return { ok: false };
+  const p: any = await res.json().catch(() => ({}));
+  if (!p?.id) return { ok: false };
+  return {
+    ok: true,
+    status: String(p.status || ''),
+    orderId: p.order_id ? String(p.order_id) : undefined,
+    amount: Number(p.amount || 0),
+    currency: String(p.currency || 'INR'),
+    method: p.method ? String(p.method) : undefined,
+    vpa: p.vpa ? String(p.vpa) : undefined,
+    email: p.email ? String(p.email) : undefined,
+    contact: p.contact ? String(p.contact) : undefined,
+    rrn:
+      p.acquirer_data?.rrn ||
+      p.acquirer_data?.upi_transaction_id ||
+      String(p.id),
+    errorDescription: p.error_description ? String(p.error_description) : undefined,
+  };
+}
+
 async function checkRazorpayPaymentById(
   paymentId: string,
   expectedAmountRupees: number
 ): Promise<{ paid: boolean; failed?: boolean; paymentId?: string }> {
-  const res = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`, {
-    headers: { Authorization: razorpayAuthHeader() },
-  });
-  if (!res.ok) return { paid: false };
-  const p: any = await res.json().catch(() => ({}));
+  const details = await fetchRazorpayPaymentDetails(paymentId);
+  if (!details.ok) return { paid: false };
   const expectedPaise = Math.round(expectedAmountRupees * 100);
   if (
-    (p.status === 'captured' || p.status === 'authorized') &&
-    Number(p.amount) >= expectedPaise
+    (details.status === 'captured' || details.status === 'authorized') &&
+    Number(details.amount || 0) >= expectedPaise
   ) {
-    const refId =
-      p.acquirer_data?.rrn ||
-      p.acquirer_data?.upi_transaction_id ||
-      p.id;
-    return { paid: true, paymentId: String(refId) };
+    return { paid: true, paymentId: details.rrn || paymentId };
   }
-  if (p.status === 'failed') return { paid: false, failed: true };
+  if (details.status === 'failed') return { paid: false, failed: true };
   return { paid: false };
+}
+
+async function confirmOrderFromVerifiedSession(
+  sess: UpiPaymentSession,
+  opts: {
+    verifiedVia: 'SIGNATURE' | 'WEBHOOK' | 'POLL' | 'ADMIN';
+    razorpayPaymentId?: string;
+    method?: string;
+    vpa?: string;
+    email?: string;
+    contact?: string;
+    paymentStatus?: 'CAPTURED' | 'AUTHORIZED';
+    webhookEventId?: string;
+    rawEventType?: string;
+  }
+) {
+  if (sess.consumedOrderId) {
+    const existing = await Store.getOrderById(sess.consumedOrderId);
+    if (existing) return existing;
+  }
+  if (sess.razorpayOrderId) {
+    const existingByRzp = await Store.findOrderByRazorpayOrderId(sess.razorpayOrderId);
+    if (existingByRzp) {
+      sess.consumedOrderId = existingByRzp.id;
+      return existingByRzp;
+    }
+  }
+  if (sess.confirmPromise) {
+    return sess.confirmPromise;
+  }
+  const snap = sess.checkoutSnapshot;
+  if (!snap) return null;
+
+  sess.confirmPromise = (async () => {
+    try {
+      const paymentMode = sess.paymentMode || getRazorpayMode() || 'test';
+      const orderNumber = /^KJ-\d{6}-\d{3}$/.test(sess.paymentRef)
+        ? sess.paymentRef
+        : `KJ-${Date.now().toString().slice(-6)}-${crypto.randomInt(100, 999)}`;
+      const deliveryOtp =
+        snap.fulfillmentType === 'DELIVERY' ? String(crypto.randomInt(1000, 9999)) : undefined;
+      const rzpPayId = opts.razorpayPaymentId || sess.razorpayPaymentId;
+      const effectiveRef = rzpPayId || sess.gatewayPaymentId || sess.paymentRef;
+      const statusNote = `Razorpay UPI payment verified (${paymentMode.toUpperCase()} mode · ${opts.verifiedVia}, Ref: ${effectiveRef}). Order confirmed!`;
+
+      const order = await Store.createOrder({
+        orderNumber,
+        userId: sess.userId,
+        restaurantId: snap.restaurant.id,
+        restaurantSnapshot: {
+          name: snap.restaurant.name,
+          slug: snap.restaurant.slug,
+          address: `${snap.restaurant.address.line1}, ${snap.restaurant.address.city}`,
+          phone: 'Kitchen contact',
+          location: snap.restaurant.location,
+        },
+        fulfillmentType: snap.fulfillmentType,
+        status: 'PLACED',
+        statusHistory: [
+          {
+            status: 'PLACED',
+            note: statusNote,
+            at: new Date().toISOString(),
+          },
+        ],
+        items: snap.items.map((it) => ({
+          foodItemId: it.foodItemId,
+          name: it.name,
+          isVeg: it.isVeg,
+          unitPrice: it.unitPrice,
+          quantity: it.quantity,
+          lineTotal: it.unitPrice * it.quantity,
+          customizations: it.selectedCustomizations,
+          specialInstructions: it.specialInstructions,
+        })),
+        addressSnapshot:
+          snap.fulfillmentType === 'DELIVERY' && snap.address
+            ? {
+                label: snap.address.label,
+                recipientName: snap.address.recipientName,
+                phone: snap.address.phone,
+                fullAddress: snap.address.fullAddress,
+                landmark: snap.address.landmark,
+                deliveryInstructions: snap.address.deliveryInstructions,
+                location: { type: 'Point', coordinates: [snap.address.lng, snap.address.lat] },
+              }
+            : {
+                label: 'Takeaway',
+                recipientName: snap.userName,
+                phone: snap.userPhone || '',
+                fullAddress: `Pickup at ${snap.restaurant.name}`,
+                landmark: snap.restaurant.address.line1,
+                deliveryInstructions: '',
+                location: snap.restaurant.location,
+              },
+        contactlessDelivery: snap.contactlessDelivery,
+        scheduledFor: snap.scheduledFor,
+        couponCode: snap.couponCode || undefined,
+        pricing: snap.pricing,
+        paymentMethod: 'RAZORPAY_UPI',
+        paymentStatus: 'PAID',
+        paymentMode,
+        razorpayOrderId: sess.razorpayOrderId,
+        razorpayPaymentId: rzpPayId,
+        utrReference: effectiveRef,
+        deliveryOtp,
+        deliveryOtpHash: deliveryOtp ? hashOtp(deliveryOtp) : undefined,
+        etaMinutes: snap.restaurant.avgPrepTimeMins + (snap.fulfillmentType === 'DELIVERY' ? 12 : 0),
+      });
+
+      sess.consumedOrderId = order.id;
+
+      await Store.upsertPaymentTransaction({
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        paymentRef: sess.paymentRef,
+        userId: sess.userId,
+        provider: 'RAZORPAY',
+        mode: paymentMode,
+        providerOrderId: sess.razorpayOrderId,
+        providerPaymentId: rzpPayId,
+        amountPaise: sess.amountPaise,
+        currency: sess.currency || 'INR',
+        status: opts.paymentStatus || 'CAPTURED',
+        method: opts.method || 'upi',
+        vpa: opts.vpa,
+        email: opts.email,
+        contact: opts.contact,
+        verifiedVia: opts.verifiedVia,
+        signatureVerified: opts.verifiedVia === 'SIGNATURE' || opts.verifiedVia === 'WEBHOOK',
+        webhookEventId: opts.webhookEventId,
+        rawEventType: opts.rawEventType,
+        failureReason: undefined,
+      }).catch((err) => {
+        console.error('[Payment] Failed to persist verified transaction:', err?.message || err);
+      });
+
+      if (snap.couponCode) {
+        await Store.incrementCouponUsage(snap.couponCode).catch(() => {});
+      }
+      if (snap.loyaltyDiscount > 0) {
+        await AdminStore.adjustLoyaltyPoints(
+          sess.userId,
+          -snap.loyaltyDiscount,
+          'REDEEM',
+          `Redeemed on order ${order.orderNumber}`,
+          order.id
+        ).catch(() => {});
+      }
+
+      const userCart = await Store.getCart(snap.ownerKey);
+      userCart.items = [];
+      userCart.restaurantId = null;
+      userCart.couponCode = null;
+      await Store.saveCart(userCart).catch(() => {});
+
+      await Store.addNotification({
+        userId: sess.userId,
+        title: `Order ${order.orderNumber} confirmed`,
+        body: `Razorpay UPI payment of ₹${order.pricing.grandTotal} verified (${paymentMode.toUpperCase()} mode).`,
+        type: 'ORDER',
+      }).catch(() => {});
+
+      await notifyUsersByRole(
+        ['SUPER_ADMIN', 'RESTAURANT_OWNER'],
+        `New Paid UPI Order ${order.orderNumber}`,
+        `${order.restaurantSnapshot.name} · ₹${order.pricing.grandTotal} · Razorpay ${paymentMode.toUpperCase()} · Ref ${effectiveRef}`,
+        'PAYMENT',
+        { orderId: order.id, orderNumber: order.orderNumber }
+      );
+
+      emitOrderUpdate(order.id, order);
+      return order;
+    } finally {
+      sess.confirmPromise = undefined;
+    }
+  })();
+
+  return sess.confirmPromise;
 }
 
 async function createRazorpayUpiCollect(params: {
@@ -292,11 +619,11 @@ async function createRazorpayUpiCollect(params: {
   return { orderId: String(orderData.id), paymentId: String(razorpayPaymentId) };
 }
 
-// Raw-body Razorpay webhook for instant HMAC-SHA256 verified auto-confirmation
+// Raw-body Razorpay webhook for instant HMAC-SHA256 verified auto-confirmation & transaction logging
 app.post(
   '/api/payments/webhook/razorpay',
   express.raw({ type: 'application/json', limit: '256kb' }),
-  (req, res) => {
+  async (req, res) => {
     const secret = APP_CONFIG.razorpay.webhookSecret;
     if (!secret) {
       res.status(503).json({ error: 'Razorpay webhook secret is not configured.' });
@@ -320,39 +647,167 @@ app.post(
       return;
     }
 
+    const webhookEventId = String(req.headers['x-razorpay-event-id'] || '').trim() || undefined;
+    if (webhookEventId) {
+      const seen = await Store.findPaymentByWebhookEventId(webhookEventId);
+      if (seen) {
+        res.json({ received: true, duplicate: true });
+        return;
+      }
+    }
+
     const eventName = String(event?.event || '');
     const qrId = event?.payload?.qr_code?.entity?.id || event?.payload?.payment?.entity?.qr_code_id;
     const paymentEntity = event?.payload?.payment?.entity;
+    const orderEntity = event?.payload?.order?.entity;
+    const rzpOrderId = paymentEntity?.order_id || orderEntity?.id;
+    const rzpPaymentId = paymentEntity?.id ? String(paymentEntity.id) : undefined;
     const paymentRefFromNotes =
-      paymentEntity?.notes?.paymentRef || event?.payload?.qr_code?.entity?.notes?.paymentRef;
+      paymentEntity?.notes?.paymentRef ||
+      orderEntity?.notes?.paymentRef ||
+      event?.payload?.qr_code?.entity?.notes?.paymentRef;
+    const mode: 'test' | 'live' = getRazorpayMode() || 'test';
 
-    if (
-      eventName === 'qr_code.credited' ||
-      eventName === 'payment.captured' ||
-      eventName === 'order.paid'
-    ) {
-      const paymentId = String(
-        paymentEntity?.acquirer_data?.rrn ||
-          paymentEntity?.acquirer_data?.upi_transaction_id ||
-          paymentEntity?.id ||
-          `RZP-${Date.now()}`
-      );
-      const paidPaise = Number(paymentEntity?.amount || 0);
-      for (const sess of upiSessions.values()) {
-        const matchesRef = paymentRefFromNotes && sess.paymentRef === String(paymentRefFromNotes);
-        const matchesQr = qrId && sess.razorpayQrId === String(qrId);
-        const matchesOrder =
-          paymentEntity?.order_id && sess.razorpayOrderId === String(paymentEntity.order_id);
-        const matchesPayment =
-          paymentEntity?.id && sess.razorpayPaymentId === String(paymentEntity.id);
-        if ((matchesRef || matchesQr || matchesOrder || matchesPayment) && sess.status === 'PENDING') {
-          if (paidPaise === 0 || paidPaise >= Math.round(sess.amount * 100)) {
-            sess.status = 'PAID';
-            sess.gatewayPaymentId = paymentId;
-            sess.verifiedAt = new Date().toISOString();
+    let matchedSession: UpiPaymentSession | undefined;
+    for (const sess of upiSessions.values()) {
+      const matchesRef = paymentRefFromNotes && sess.paymentRef === String(paymentRefFromNotes);
+      const matchesQr = qrId && sess.razorpayQrId === String(qrId);
+      const matchesOrder = rzpOrderId && sess.razorpayOrderId === String(rzpOrderId);
+      const matchesPayment = rzpPaymentId && sess.razorpayPaymentId === String(rzpPaymentId);
+      if (matchesRef || matchesQr || matchesOrder || matchesPayment) {
+        matchedSession = sess;
+        break;
+      }
+    }
+
+    try {
+      if (
+        eventName === 'qr_code.credited' ||
+        eventName === 'payment.captured' ||
+        eventName === 'payment.authorized' ||
+        eventName === 'order.paid'
+      ) {
+        const displayRef = String(
+          paymentEntity?.acquirer_data?.rrn ||
+            paymentEntity?.acquirer_data?.upi_transaction_id ||
+            rzpPaymentId ||
+            `RZP-${Date.now()}`
+        );
+        const paidPaise = Number(paymentEntity?.amount || orderEntity?.amount_paid || 0);
+        const txStatus: 'CAPTURED' | 'AUTHORIZED' =
+          eventName === 'payment.authorized' ? 'AUTHORIZED' : 'CAPTURED';
+
+        if (matchedSession) {
+          const expectedPaise = matchedSession.amountPaise || Math.round(matchedSession.amount * 100);
+          if (paidPaise > 0 && paidPaise < expectedPaise) {
+            console.warn(
+              `[Razorpay Webhook] Amount mismatch for ${matchedSession.paymentRef}: paid ${paidPaise} < expected ${expectedPaise}`
+            );
+            res.json({ received: true, ignored: 'amount_mismatch' });
+            return;
+          }
+
+          matchedSession.status = 'PAID';
+          matchedSession.razorpayPaymentId = rzpPaymentId || matchedSession.razorpayPaymentId;
+          matchedSession.gatewayPaymentId = displayRef;
+          matchedSession.verifiedAt = new Date().toISOString();
+          matchedSession.verifiedVia = 'WEBHOOK';
+
+          if (matchedSession.checkoutSnapshot && txStatus === 'CAPTURED') {
+            await confirmOrderFromVerifiedSession(matchedSession, {
+              verifiedVia: 'WEBHOOK',
+              razorpayPaymentId: rzpPaymentId,
+              method: paymentEntity?.method || 'upi',
+              vpa: paymentEntity?.vpa || undefined,
+              email: paymentEntity?.email || undefined,
+              contact: paymentEntity?.contact || undefined,
+              paymentStatus: txStatus,
+              webhookEventId,
+              rawEventType: eventName,
+            });
+          } else {
+            await Store.upsertPaymentTransaction({
+              paymentRef: matchedSession.paymentRef,
+              orderId: matchedSession.consumedOrderId,
+              userId: matchedSession.userId,
+              provider: 'RAZORPAY',
+              mode,
+              providerOrderId: matchedSession.razorpayOrderId || (rzpOrderId ? String(rzpOrderId) : undefined),
+              providerPaymentId: rzpPaymentId,
+              amountPaise: paidPaise || expectedPaise,
+              currency: String(paymentEntity?.currency || matchedSession.currency || 'INR'),
+              status: txStatus,
+              method: paymentEntity?.method || 'upi',
+              vpa: paymentEntity?.vpa || undefined,
+              email: paymentEntity?.email || undefined,
+              contact: paymentEntity?.contact || undefined,
+              verifiedVia: 'WEBHOOK',
+              signatureVerified: true,
+              webhookEventId,
+              rawEventType: eventName,
+            });
+          }
+        } else if (rzpOrderId) {
+          // Handle webhook for an order already stored in DB (e.g. after server restart)
+          const existingOrder = await Store.findOrderByRazorpayOrderId(String(rzpOrderId));
+          if (existingOrder) {
+            await Store.upsertPaymentTransaction({
+              orderId: existingOrder.id,
+              orderNumber: existingOrder.orderNumber,
+              userId: existingOrder.userId,
+              provider: 'RAZORPAY',
+              mode,
+              providerOrderId: String(rzpOrderId),
+              providerPaymentId: rzpPaymentId,
+              amountPaise: paidPaise || Math.round(existingOrder.pricing.grandTotal * 100),
+              currency: String(paymentEntity?.currency || 'INR'),
+              status: txStatus,
+              method: paymentEntity?.method || 'upi',
+              vpa: paymentEntity?.vpa || undefined,
+              verifiedVia: 'WEBHOOK',
+              signatureVerified: true,
+              webhookEventId,
+              rawEventType: eventName,
+            });
+            if (existingOrder.paymentStatus !== 'PAID' && txStatus === 'CAPTURED') {
+              await Store.updateOrderStatus(
+                existingOrder.id,
+                existingOrder.status,
+                `Razorpay webhook verified payment (${displayRef}).`,
+                { paymentStatus: 'PAID', razorpayPaymentId: rzpPaymentId, utrReference: displayRef }
+              );
+            }
           }
         }
+      } else if (eventName === 'payment.failed') {
+        const reason = String(paymentEntity?.error_description || paymentEntity?.error_reason || 'Payment failed');
+        if (matchedSession && matchedSession.status === 'PENDING') {
+          matchedSession.status = 'FAILED';
+          matchedSession.failureReason = reason;
+          await Store.upsertPaymentTransaction({
+            paymentRef: matchedSession.paymentRef,
+            userId: matchedSession.userId,
+            provider: 'RAZORPAY',
+            mode,
+            providerOrderId: matchedSession.razorpayOrderId || (rzpOrderId ? String(rzpOrderId) : undefined),
+            providerPaymentId: rzpPaymentId,
+            amountPaise: Number(paymentEntity?.amount || matchedSession.amountPaise),
+            currency: String(paymentEntity?.currency || 'INR'),
+            status: 'FAILED',
+            method: paymentEntity?.method || 'upi',
+            vpa: paymentEntity?.vpa || undefined,
+            verifiedVia: 'WEBHOOK',
+            signatureVerified: true,
+            webhookEventId,
+            rawEventType: eventName,
+            failureReason: reason,
+          });
+        }
       }
+    } catch (err: any) {
+      console.error('[Razorpay Webhook] Processing error:', err?.message || err);
+      res.status(500).json({ error: 'Webhook processing failed.' });
+      return;
     }
 
     res.json({ received: true });
@@ -422,6 +877,8 @@ app.use('/api/auth/register', createRateLimiter({ name: 'auth-register', windowM
 app.use('/api/auth/otp', createRateLimiter({ name: 'auth-otp', windowMs: 60_000, max: 15 }));
 app.use('/api/auth/forgot-password', createRateLimiter({ name: 'auth-forgot', windowMs: 60_000, max: 10 }));
 app.use('/api/orders/checkout', createRateLimiter({ name: 'checkout', windowMs: 60_000, max: 20 }));
+app.use('/api/payments/razorpay/order', createRateLimiter({ name: 'rzp-order', windowMs: 60_000, max: 20 }));
+app.use('/api/payments/razorpay/verify', createRateLimiter({ name: 'rzp-verify', windowMs: 60_000, max: 30 }));
 
 const getCartOwnerKey = (req: AuthedRequest): string => {
   if (req.user?.userId) return `user:${req.user.userId}`;
@@ -544,6 +1001,8 @@ app.get('/api/health', (_req, res) => {
       mongodb: getMongoStatus().connected,
       directUpi: isDirectUpiConfigured(),
       razorpay: isRazorpayConfigured(),
+      razorpayMode: getRazorpayMode(),
+      razorpayWebhookConfigured: isRazorpayWebhookConfigured(),
       autoVerifyPayments: isRazorpayConfigured(),
       cloudinary: APP_CONFIG.cloudinary.configured,
       fcm: APP_CONFIG.fcm.configured,
@@ -1859,7 +2318,7 @@ const upiIntentSchema = z.object({
 
 const checkoutSchema = z.object({
   fulfillmentType: z.enum(['DELIVERY', 'TAKEAWAY']).default('DELIVERY'),
-  paymentMethod: z.enum(['DIRECT_UPI', 'COD', 'ADMIN_COUPON']).default('DIRECT_UPI'),
+  paymentMethod: z.enum(['RAZORPAY_UPI', 'DIRECT_UPI', 'COD', 'ADMIN_COUPON']).default('DIRECT_UPI'),
   utr: z
     .string()
     .trim()
@@ -1962,15 +2421,9 @@ app.post('/api/payments/upi-intent', requireAuth, async (req: AuthedRequest, res
       });
       razorpayQrId = qr.qrId;
       qrImageUrl = qr.imageUrl;
-    } catch (err) {
-      if (isDirectUpiConfigured()) {
-        gatewayMode = 'direct_upi';
-      } else {
-        res.status(502).json({
-          error: err instanceof Error ? err.message : 'Unable to generate dynamic payment QR.',
-        });
-        return;
-      }
+    } catch {
+      // Dynamic QR is optional (often disabled on fresh Razorpay Test Mode accounts).
+      // Keep gatewayMode as 'razorpay' so Standard Razorpay Checkout (Orders API) works cleanly.
     }
   }
 
@@ -1983,12 +2436,16 @@ app.post('/api/payments/upi-intent', requireAuth, async (req: AuthedRequest, res
     });
   }
 
+  const paymentMode = getRazorpayMode() || undefined;
   upiSessions.set(paymentRef, {
     paymentRef,
     userId: req.user!.userId,
     amount: payableAmount,
+    amountPaise: Math.round(payableAmount * 100),
+    currency: 'INR',
     status: isAdminFree ? 'PAID' : 'PENDING',
     gatewayMode,
+    paymentMode: gatewayMode === 'razorpay' ? paymentMode : undefined,
     razorpayQrId,
     qrImageUrl,
     upiUri,
@@ -2012,11 +2469,436 @@ app.post('/api/payments/upi-intent', requireAuth, async (req: AuthedRequest, res
     merchantName: APP_CONFIG.upi.merchantName,
     restaurantName: cartState.restaurant.name,
     gatewayMode,
+    razorpayMode: gatewayMode === 'razorpay' ? paymentMode : null,
     qrImageUrl: qrImageUrl || null,
     upiUri,
     expiresAt: new Date(expiresAt).toISOString(),
     autoVerifySupported: gatewayMode === 'razorpay' || gatewayMode === 'admin_free',
   });
+});
+
+// =========================================================================
+// RAZORPAY STANDARD CHECKOUT (UPI) — ORDER CREATION, VERIFICATION & LEDGER
+// =========================================================================
+app.post('/api/payments/razorpay/order', requireAuth, async (req: AuthedRequest, res) => {
+  pruneExpiredUpiSessions();
+  if (!isRazorpayConfigured()) {
+    res.status(503).json({
+      error: 'Razorpay is not configured yet. Add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Settings → Secrets.',
+      code: 'RAZORPAY_NOT_CONFIGURED',
+    });
+    return;
+  }
+
+  const parsed = z
+    .object({
+      paymentRef: z.string().trim().min(4).max(64).optional(),
+      fulfillmentType: z.enum(['DELIVERY', 'TAKEAWAY']).default('DELIVERY'),
+      useLoyaltyPoints: z.boolean().default(false),
+      contactlessDelivery: z.boolean().default(false),
+      scheduledFor: z.string().optional(),
+      address: addressPayloadSchema.optional(),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid Razorpay order request.' });
+    return;
+  }
+
+  const { fulfillmentType, useLoyaltyPoints, contactlessDelivery, scheduledFor, address } = parsed.data;
+  if (fulfillmentType === 'DELIVERY' && !address) {
+    res.status(400).json({ error: 'Please select or enter a delivery address.' });
+    return;
+  }
+
+  const ownerKey = getCartOwnerKey(req);
+  let cartState = await buildCartResponse(
+    ownerKey,
+    address?.lat,
+    address?.lng,
+    fulfillmentType,
+    req.user!.role
+  );
+  if (cartState.items.length === 0 && typeof req.headers['x-guest-id'] === 'string') {
+    const guestKey = `guest:${String(req.headers['x-guest-id']).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)}`;
+    cartState = await buildCartResponse(
+      guestKey,
+      address?.lat,
+      address?.lng,
+      fulfillmentType,
+      req.user!.role
+    );
+  }
+
+  if (!cartState.restaurant || cartState.items.length === 0) {
+    res.status(400).json({ error: 'Your cart is empty.' });
+    return;
+  }
+  if (!cartState.restaurant.isOpen) {
+    res.status(400).json({ error: 'This kitchen is currently closed.' });
+    return;
+  }
+  if (fulfillmentType === 'DELIVERY' && !cartState.serviceable) {
+    res.status(400).json({
+      error: `Selected address is ${cartState.distanceKm} km away — outside this kitchen's ${cartState.restaurant.deliveryRadiusKm} km delivery zone.`,
+    });
+    return;
+  }
+
+  const userDoc = await Store.findUserById(req.user!.userId);
+  let loyaltyDiscount = 0;
+  if (useLoyaltyPoints) {
+    const available = Math.max(0, Number(userDoc?.loyaltyPoints || 0));
+    const cap = Math.floor(cartState.bill.subtotal * 0.2);
+    loyaltyDiscount = Math.min(available, cap);
+  }
+
+  const finalPricing =
+    loyaltyDiscount > 0
+      ? {
+          ...cartState.bill,
+          discountAmount: cartState.bill.discountAmount + loyaltyDiscount,
+          grandTotal: Math.max(0, cartState.bill.grandTotal - loyaltyDiscount),
+        }
+      : cartState.bill;
+
+  if (finalPricing.grandTotal <= 0) {
+    res.status(400).json({
+      error: 'Order total is ₹0 — use the free checkout option instead of Razorpay.',
+    });
+    return;
+  }
+
+  const amountPaise = Math.round(finalPricing.grandTotal * 100);
+  if (amountPaise < 100) {
+    res.status(400).json({ error: 'Razorpay requires a minimum payable amount of ₹1.00.' });
+    return;
+  }
+
+  const mode: 'test' | 'live' = getRazorpayMode() || 'test';
+  const existingSession = parsed.data.paymentRef ? upiSessions.get(parsed.data.paymentRef) : undefined;
+  const canReuseSession = Boolean(
+    existingSession &&
+      existingSession.userId === req.user!.userId &&
+      existingSession.status === 'PENDING' &&
+      existingSession.razorpayOrderId &&
+      existingSession.amountPaise === amountPaise &&
+      Date.now() < existingSession.expiresAt
+  );
+
+  const paymentRef =
+    canReuseSession && existingSession
+      ? existingSession.paymentRef
+      : parsed.data.paymentRef && /^KJ-\d{6}-\d{3}$/.test(parsed.data.paymentRef) && (!existingSession || existingSession.userId === req.user!.userId)
+      ? parsed.data.paymentRef
+      : `KJ-${Date.now().toString().slice(-6)}-${crypto.randomInt(100, 999)}`;
+
+  const checkoutSnapshot: RazorpayCheckoutSnapshot = {
+    ownerKey,
+    userName: req.user!.name,
+    userPhone: userDoc?.phone || req.user!.phone,
+    userRole: req.user!.role,
+    fulfillmentType,
+    contactlessDelivery,
+    scheduledFor,
+    useLoyaltyPoints: useLoyaltyPoints && loyaltyDiscount > 0,
+    loyaltyDiscount,
+    address,
+    restaurant: {
+      id: cartState.restaurant.id,
+      name: cartState.restaurant.name,
+      slug: cartState.restaurant.slug,
+      avgPrepTimeMins: cartState.restaurant.avgPrepTimeMins,
+      address: {
+        line1: cartState.restaurant.address.line1,
+        city: cartState.restaurant.address.city,
+      },
+      location: cartState.restaurant.location,
+    },
+    items: cartState.items.map((it) => ({
+      foodItemId: it.foodItemId,
+      name: it.name,
+      isVeg: it.isVeg,
+      unitPrice: it.unitPrice,
+      quantity: it.quantity,
+      selectedCustomizations: it.selectedCustomizations,
+      specialInstructions: it.specialInstructions,
+    })),
+    couponCode: cartState.couponCode || null,
+    pricing: finalPricing,
+  };
+
+  let rzpOrder: { orderId: string; amount: number; currency: string };
+  if (canReuseSession && existingSession?.razorpayOrderId) {
+    rzpOrder = {
+      orderId: existingSession.razorpayOrderId,
+      amount: existingSession.amountPaise,
+      currency: existingSession.currency || 'INR',
+    };
+  } else {
+    try {
+      rzpOrder = await createRazorpayOrder({
+        paymentRef,
+        amountPaise,
+        currency: 'INR',
+        notes: {
+          userId: req.user!.userId,
+          restaurantName: cartState.restaurant.name.slice(0, 60),
+          fulfillmentType,
+          mode,
+        },
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to create Razorpay order.',
+      });
+      return;
+    }
+  }
+
+  const expiresAt = Date.now() + 15 * 60_000;
+  upiSessions.set(paymentRef, {
+    ...(existingSession || {}),
+    paymentRef,
+    userId: req.user!.userId,
+    amount: finalPricing.grandTotal,
+    amountPaise: rzpOrder.amount,
+    currency: rzpOrder.currency,
+    status: 'PENDING',
+    gatewayMode: 'razorpay',
+    paymentMode: mode,
+    razorpayOrderId: rzpOrder.orderId,
+    upiUri: existingSession?.upiUri || '',
+    expiresAt,
+    couponCode: cartState.couponCode || null,
+    checkoutSnapshot,
+  });
+
+  await Store.upsertPaymentTransaction({
+    paymentRef,
+    userId: req.user!.userId,
+    provider: 'RAZORPAY',
+    mode,
+    providerOrderId: rzpOrder.orderId,
+    amountPaise: rzpOrder.amount,
+    currency: rzpOrder.currency,
+    status: 'CREATED',
+    method: 'upi',
+    email: userDoc?.email || req.user!.email || undefined,
+    contact: userDoc?.phone || req.user!.phone || undefined,
+    signatureVerified: false,
+  }).catch((err) => {
+    console.error('[Razorpay] Failed to store initial transaction record:', err?.message || err);
+  });
+
+  res.json({
+    paymentRef,
+    keyId: APP_CONFIG.razorpay.keyId, // Public Key ID only — secret stays strictly server-side
+    orderId: rzpOrder.orderId,
+    amount: rzpOrder.amount,
+    amountRupees: finalPricing.grandTotal,
+    currency: rzpOrder.currency,
+    mode,
+    merchantName: APP_CONFIG.upi.merchantName || 'Khao Ji',
+    restaurantName: cartState.restaurant.name,
+    prefill: {
+      name: userDoc?.name || req.user!.name || '',
+      email: userDoc?.email || req.user!.email || '',
+      contact: userDoc?.phone || req.user!.phone || '',
+    },
+    bill: finalPricing,
+    expiresAt: new Date(expiresAt).toISOString(),
+  });
+});
+
+app.post('/api/payments/razorpay/verify', requireAuth, async (req: AuthedRequest, res) => {
+  if (!isRazorpayConfigured()) {
+    res.status(503).json({ error: 'Razorpay is not configured on the server.' });
+    return;
+  }
+
+  const parsed = z
+    .object({
+      paymentRef: z.string().trim().min(4).max(64),
+      razorpay_order_id: z.string().trim().min(6).max(80),
+      razorpay_payment_id: z.string().trim().min(6).max(80),
+      razorpay_signature: z.string().trim().min(16).max(256),
+    })
+    .safeParse(req.body);
+
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid verification payload.' });
+    return;
+  }
+
+  const { paymentRef, razorpay_order_id, razorpay_payment_id, razorpay_signature } = parsed.data;
+  const sess = upiSessions.get(paymentRef);
+
+  if (!sess) {
+    // Check if webhook already finalized this Razorpay order
+    const existingOrder = await Store.findOrderByRazorpayOrderId(razorpay_order_id);
+    if (existingOrder && (existingOrder.userId === req.user!.userId || req.user!.role === 'SUPER_ADMIN')) {
+      res.json({ verified: true, order: existingOrder });
+      return;
+    }
+    res.status(404).json({ error: 'Payment session not found or expired. Please retry checkout.' });
+    return;
+  }
+
+  if (sess.userId !== req.user!.userId && req.user!.role !== 'SUPER_ADMIN') {
+    res.status(403).json({ error: 'Not authorized to verify this payment.' });
+    return;
+  }
+
+  if (sess.razorpayOrderId !== razorpay_order_id) {
+    res.status(400).json({ error: 'Razorpay order ID does not match this payment session.' });
+    return;
+  }
+
+  // Idempotent: if webhook or an earlier verify already confirmed this order, return it directly
+  if (sess.consumedOrderId) {
+    const existingOrder = await Store.getOrderById(sess.consumedOrderId);
+    if (existingOrder) {
+      res.json({ verified: true, order: existingOrder });
+      return;
+    }
+  }
+
+  // 1. Cryptographic HMAC-SHA256 signature verification (timing-safe)
+  const signatureOk = verifyRazorpayCheckoutSignature(
+    razorpay_order_id,
+    razorpay_payment_id,
+    razorpay_signature
+  );
+  const mode: 'test' | 'live' = sess.paymentMode || getRazorpayMode() || 'test';
+
+  if (!signatureOk) {
+    await Store.upsertPaymentTransaction({
+      paymentRef: sess.paymentRef,
+      userId: sess.userId,
+      provider: 'RAZORPAY',
+      mode,
+      providerOrderId: razorpay_order_id,
+      providerPaymentId: razorpay_payment_id,
+      amountPaise: sess.amountPaise,
+      currency: sess.currency || 'INR',
+      status: 'FAILED',
+      verifiedVia: 'SIGNATURE',
+      signatureVerified: false,
+      failureReason: 'Signature verification failed',
+    }).catch(() => {});
+    res.status(400).json({ error: 'Payment signature verification failed. Order was NOT confirmed.' });
+    return;
+  }
+
+  // 2. Server-to-server cross-check with Razorpay Payments API for status, order ID, and amount
+  let details: Awaited<ReturnType<typeof fetchRazorpayPaymentDetails>> = { ok: false };
+  try {
+    details = await fetchRazorpayPaymentDetails(razorpay_payment_id);
+  } catch {
+    // Non-fatal fallback only when HMAC signature already passed; keep warning logged
+    console.warn(`[Razorpay] Could not cross-check payment ${razorpay_payment_id} via API; relying on verified HMAC signature.`);
+  }
+
+  if (details.ok) {
+    if (details.orderId && details.orderId !== razorpay_order_id) {
+      res.status(400).json({ error: 'Payment does not belong to this Razorpay order.' });
+      return;
+    }
+    if (typeof details.amount === 'number' && details.amount < sess.amountPaise) {
+      res.status(400).json({ error: 'Paid amount is less than the expected order total.' });
+      return;
+    }
+    if (details.status === 'failed') {
+      sess.status = 'FAILED';
+      sess.failureReason = details.errorDescription || 'Payment failed at bank/gateway.';
+      await Store.upsertPaymentTransaction({
+        paymentRef: sess.paymentRef,
+        userId: sess.userId,
+        provider: 'RAZORPAY',
+        mode,
+        providerOrderId: razorpay_order_id,
+        providerPaymentId: razorpay_payment_id,
+        amountPaise: sess.amountPaise,
+        currency: details.currency || 'INR',
+        status: 'FAILED',
+        method: details.method || 'upi',
+        vpa: details.vpa,
+        verifiedVia: 'SIGNATURE',
+        signatureVerified: true,
+        failureReason: sess.failureReason,
+      }).catch(() => {});
+      res.status(402).json({ error: sess.failureReason });
+      return;
+    }
+    if (details.status && !['captured', 'authorized'].includes(details.status)) {
+      res.status(402).json({
+        error: `Payment status is "${details.status}" — order cannot be confirmed until payment is captured.`,
+      });
+      return;
+    }
+  }
+
+  sess.status = 'PAID';
+  sess.razorpayPaymentId = razorpay_payment_id;
+  sess.gatewayPaymentId = details.rrn || razorpay_payment_id;
+  sess.verifiedAt = new Date().toISOString();
+  sess.verifiedVia = 'SIGNATURE';
+
+  const order = await confirmOrderFromVerifiedSession(sess, {
+    verifiedVia: 'SIGNATURE',
+    razorpayPaymentId: razorpay_payment_id,
+    method: details.method || 'upi',
+    vpa: details.vpa,
+    email: details.email,
+    contact: details.contact,
+    paymentStatus: details.status === 'authorized' ? 'AUTHORIZED' : 'CAPTURED',
+  });
+
+  if (!order) {
+    // Session had signature verified but no checkout snapshot — persist tx and ask client to call /checkout
+    await Store.upsertPaymentTransaction({
+      paymentRef: sess.paymentRef,
+      userId: sess.userId,
+      provider: 'RAZORPAY',
+      mode,
+      providerOrderId: razorpay_order_id,
+      providerPaymentId: razorpay_payment_id,
+      amountPaise: sess.amountPaise,
+      currency: details.currency || 'INR',
+      status: details.status === 'authorized' ? 'AUTHORIZED' : 'CAPTURED',
+      method: details.method || 'upi',
+      vpa: details.vpa,
+      verifiedVia: 'SIGNATURE',
+      signatureVerified: true,
+    }).catch(() => {});
+    res.json({
+      verified: true,
+      paymentRef: sess.paymentRef,
+      razorpayOrderId: razorpay_order_id,
+      razorpayPaymentId: razorpay_payment_id,
+      requiresOrderSubmit: true,
+    });
+    return;
+  }
+
+  res.json({
+    verified: true,
+    paymentRef: sess.paymentRef,
+    razorpayOrderId: razorpay_order_id,
+    razorpayPaymentId: razorpay_payment_id,
+    mode,
+    order,
+  });
+});
+
+// List stored payment transactions (customers see only their own; Super Admin sees all)
+app.get('/api/payments/transactions', requireAuth, async (req: AuthedRequest, res) => {
+  const transactions =
+    req.user!.role === 'SUPER_ADMIN'
+      ? await Store.listAllPayments()
+      : await Store.listPaymentsByUser(req.user!.userId);
+  res.json({ transactions });
 });
 
 // Auto-poll payment verification status (checks Razorpay API server-side when configured)
@@ -2068,10 +2950,14 @@ app.get('/api/payments/status/:paymentRef', requireAuth, async (req: AuthedReque
     status: sess.status,
     amount: sess.amount,
     gatewayMode: sess.gatewayMode,
+    paymentMode: sess.paymentMode || null,
+    razorpayOrderId: sess.razorpayOrderId || null,
+    orderId: sess.consumedOrderId || null,
     payerUpiId: sess.payerUpiId || null,
     collectRequestedAt: sess.collectRequestedAt || null,
     gatewayPaymentId: sess.gatewayPaymentId || null,
     verifiedAt: sess.verifiedAt || null,
+    failureReason: sess.failureReason || null,
     expiresAt: new Date(sess.expiresAt).toISOString(),
   });
 });
@@ -2274,9 +3160,17 @@ app.post('/api/orders/checkout', requireAuth, async (req: AuthedRequest, res) =>
       Math.round(session.amount) === Math.round(finalPricing.grandTotal)
   );
 
-  let effectivePaymentMethod: 'DIRECT_UPI' | 'COD' | 'ADMIN_COUPON' = paymentMethod;
+  let effectivePaymentMethod: 'RAZORPAY_UPI' | 'DIRECT_UPI' | 'COD' | 'ADMIN_COUPON' = paymentMethod;
   let effectivePaymentStatus: 'PENDING' | 'VERIFICATION_PENDING' | 'PAID' = 'PENDING';
   let effectiveRef: string | undefined;
+
+  if (session?.consumedOrderId && session.userId === req.user!.userId) {
+    const alreadyCreated = await Store.getOrderById(session.consumedOrderId);
+    if (alreadyCreated) {
+      res.status(200).json({ order: alreadyCreated, alreadyConfirmed: true });
+      return;
+    }
+  }
 
   if (isAdminFreeOrder) {
     effectivePaymentMethod = 'ADMIN_COUPON';
@@ -2296,9 +3190,9 @@ app.post('/api/orders/checkout', requireAuth, async (req: AuthedRequest, res) =>
     effectivePaymentMethod = 'COD';
     effectivePaymentStatus = 'PENDING';
   } else if (hasVerifiedSession && session) {
-    effectivePaymentMethod = 'DIRECT_UPI';
+    effectivePaymentMethod = session.razorpayOrderId ? 'RAZORPAY_UPI' : 'DIRECT_UPI';
     effectivePaymentStatus = 'PAID';
-    effectiveRef = session.gatewayPaymentId || session.paymentRef;
+    effectiveRef = session.razorpayPaymentId || session.gatewayPaymentId || session.paymentRef;
   } else if (utr && /^\d{12}$/.test(utr)) {
     if (!isDirectUpiConfigured()) {
       res.status(400).json({ error: 'Direct UPI is not configured.' });
@@ -2395,6 +3289,9 @@ app.post('/api/orders/checkout', requireAuth, async (req: AuthedRequest, res) =>
     pricing: finalPricing,
     paymentMethod: effectivePaymentMethod,
     paymentStatus: effectivePaymentStatus,
+    paymentMode: effectivePaymentMethod === 'RAZORPAY_UPI' ? (session?.paymentMode || getRazorpayMode() || 'test') : undefined,
+    razorpayOrderId: session?.razorpayOrderId,
+    razorpayPaymentId: session?.razorpayPaymentId,
     utrReference: effectiveRef,
     deliveryOtp,
     deliveryOtpHash: deliveryOtp ? hashOtp(deliveryOtp) : undefined,

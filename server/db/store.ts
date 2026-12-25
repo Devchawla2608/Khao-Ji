@@ -131,6 +131,9 @@ export interface StoredOrder {
   };
   paymentMethod: string;
   paymentStatus: string;
+  paymentMode?: 'test' | 'live';
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
   utrReference?: string;
   etaMinutes: number;
   deliveryPartnerUserId?: string;
@@ -200,12 +203,39 @@ export interface PendingRegistration {
   lastSentAt: number;
 }
 
+export interface StoredPayment {
+  id: string;
+  orderId?: string;
+  orderNumber?: string;
+  paymentRef?: string;
+  userId: string;
+  provider: 'RAZORPAY' | 'DIRECT_UPI' | 'COD' | 'ADMIN_COUPON';
+  mode: 'test' | 'live';
+  providerOrderId?: string;
+  providerPaymentId?: string;
+  amountPaise: number;
+  currency: string;
+  status: 'CREATED' | 'AUTHORIZED' | 'CAPTURED' | 'FAILED' | 'REFUNDED';
+  method?: string;
+  vpa?: string;
+  email?: string;
+  contact?: string;
+  verifiedVia?: 'SIGNATURE' | 'WEBHOOK' | 'POLL' | 'ADMIN';
+  signatureVerified?: boolean;
+  webhookEventId?: string;
+  rawEventType?: string;
+  failureReason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 // Ephemeral preview store (used strictly when MONGODB_URI is not yet configured)
 export const mem = {
   users: [] as StoredUser[],
   addresses: [] as StoredAddress[],
   carts: {} as Record<string, StoredCart>,
   orders: [] as StoredOrder[],
+  payments: [] as StoredPayment[],
   favorites: {} as Record<string, { restaurants: string[]; dishes: string[] }>,
   reviews: [] as StoredReview[],
   notifications: [] as StoredNotification[],
@@ -1439,6 +1469,9 @@ export const Store = {
         pricing: order.pricing,
         paymentMethod: order.paymentMethod,
         paymentStatus: order.paymentStatus,
+        paymentMode: order.paymentMode,
+        razorpayOrderId: order.razorpayOrderId,
+        razorpayPaymentId: order.razorpayPaymentId,
         utrReference: order.utrReference,
         deliveryOtp: order.deliveryOtp,
         deliveryOtpHash: order.deliveryOtpHash,
@@ -1505,6 +1538,9 @@ export const Store = {
         pricing: d.pricing,
         paymentMethod: d.paymentMethod,
         paymentStatus: d.paymentStatus,
+        paymentMode: d.paymentMode,
+        razorpayOrderId: d.razorpayOrderId,
+        razorpayPaymentId: d.razorpayPaymentId,
         utrReference: d.utrReference,
         etaMinutes: d.etaMinutes || 30,
         cancellationReason: d.cancellationReason,
@@ -1539,6 +1575,9 @@ export const Store = {
         pricing: d.pricing,
         paymentMethod: d.paymentMethod,
         paymentStatus: d.paymentStatus,
+        paymentMode: d.paymentMode,
+        razorpayOrderId: d.razorpayOrderId,
+        razorpayPaymentId: d.razorpayPaymentId,
         utrReference: d.utrReference,
         etaMinutes: d.etaMinutes || 30,
         cancellationReason: d.cancellationReason,
@@ -1574,6 +1613,9 @@ export const Store = {
         pricing: d.pricing,
         paymentMethod: d.paymentMethod,
         paymentStatus: d.paymentStatus,
+        paymentMode: d.paymentMode,
+        razorpayOrderId: d.razorpayOrderId,
+        razorpayPaymentId: d.razorpayPaymentId,
         utrReference: d.utrReference,
         etaMinutes: d.etaMinutes || 30,
         deliveryPartnerUserId: d.deliveryPartnerUserId ? String(d.deliveryPartnerUserId) : undefined,
@@ -1598,6 +1640,209 @@ export const Store = {
     return mem.orders.some(
       (o) => o.utrReference === clean && (!excludeOrderId || o.id !== excludeOrderId)
     );
+  },
+
+  async findOrderByRazorpayOrderId(razorpayOrderId: string): Promise<StoredOrder | null> {
+    const clean = razorpayOrderId.trim();
+    if (!clean) return null;
+    if (useMongo()) {
+      const doc: any = await Models.Order.findOne({ razorpayOrderId: clean }).lean();
+      if (!doc) return null;
+      return this.getOrderById(String(doc._id));
+    }
+    const found = mem.orders.find((o) => o.razorpayOrderId === clean);
+    if (!found) return null;
+    const { deliveryOtp: _o, deliveryOtpHash: _h, ...safe } = found;
+    return safe;
+  },
+
+  async upsertPaymentTransaction(
+    input: Omit<StoredPayment, 'id' | 'createdAt' | 'updatedAt'>
+  ): Promise<StoredPayment> {
+    const now = new Date().toISOString();
+    const normalizeDoc = (d: any): StoredPayment => ({
+      id: String(d._id),
+      orderId: d.orderId ? String(d.orderId) : undefined,
+      orderNumber: d.orderNumber || undefined,
+      paymentRef: d.paymentRef || undefined,
+      userId: String(d.userId),
+      provider: d.provider,
+      mode: d.mode === 'live' ? 'live' : 'test',
+      providerOrderId: d.providerOrderId || undefined,
+      providerPaymentId: d.providerPaymentId || undefined,
+      amountPaise: Number(d.amountPaise || 0),
+      currency: d.currency || 'INR',
+      status: d.status,
+      method: d.method || undefined,
+      vpa: d.vpa || undefined,
+      email: d.email || undefined,
+      contact: d.contact || undefined,
+      verifiedVia: d.verifiedVia || undefined,
+      signatureVerified: Boolean(d.signatureVerified),
+      webhookEventId: d.webhookEventId || undefined,
+      rawEventType: d.rawEventType || undefined,
+      failureReason: d.failureReason || undefined,
+      createdAt: new Date(d.createdAt).toISOString(),
+      updatedAt: new Date(d.updatedAt).toISOString(),
+    });
+
+    if (useMongo() && /^[a-f0-9]{24}$/i.test(input.userId)) {
+      const filter = input.paymentRef
+        ? { paymentRef: input.paymentRef }
+        : input.providerOrderId
+        ? { providerOrderId: input.providerOrderId }
+        : input.providerPaymentId
+        ? { providerPaymentId: input.providerPaymentId }
+        : null;
+
+      const setFields: Record<string, unknown> = {
+        userId: input.userId,
+        provider: input.provider,
+        mode: input.mode,
+        amountPaise: input.amountPaise,
+        currency: input.currency || 'INR',
+        status: input.status,
+      };
+      if (input.orderId && /^[a-f0-9]{24}$/i.test(input.orderId)) setFields.orderId = input.orderId;
+      if (input.orderNumber) setFields.orderNumber = input.orderNumber;
+      if (input.paymentRef) setFields.paymentRef = input.paymentRef;
+      if (input.providerOrderId) setFields.providerOrderId = input.providerOrderId;
+      if (input.providerPaymentId) setFields.providerPaymentId = input.providerPaymentId;
+      if (input.method) setFields.method = input.method;
+      if (input.vpa) setFields.vpa = input.vpa;
+      if (input.email) setFields.email = input.email;
+      if (input.contact) setFields.contact = input.contact;
+      if (input.verifiedVia) setFields.verifiedVia = input.verifiedVia;
+      if (typeof input.signatureVerified === 'boolean') setFields.signatureVerified = input.signatureVerified;
+      if (input.webhookEventId) setFields.webhookEventId = input.webhookEventId;
+      if (input.rawEventType) setFields.rawEventType = input.rawEventType;
+      if (input.failureReason !== undefined) setFields.failureReason = input.failureReason;
+
+      if (filter) {
+        const doc: any = await Models.Payment.findOneAndUpdate(
+          filter,
+          { $set: setFields },
+          { upsert: true, new: true, setDefaultsOnInsert: true }
+        ).lean();
+        return normalizeDoc(doc);
+      }
+      const created: any = await Models.Payment.create(setFields);
+      return normalizeDoc(created);
+    }
+
+    const existing = mem.payments.find(
+      (p) =>
+        (input.paymentRef && p.paymentRef === input.paymentRef) ||
+        (input.providerOrderId && p.providerOrderId === input.providerOrderId) ||
+        (input.providerPaymentId && p.providerPaymentId === input.providerPaymentId)
+    );
+    if (existing) {
+      Object.assign(existing, {
+        ...existing,
+        ...Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined)),
+        updatedAt: now,
+      });
+      return existing;
+    }
+    const created: StoredPayment = {
+      ...input,
+      id: makeId('pay'),
+      createdAt: now,
+      updatedAt: now,
+    };
+    mem.payments.unshift(created);
+    return created;
+  },
+
+  async findPaymentByWebhookEventId(webhookEventId: string): Promise<StoredPayment | null> {
+    const clean = webhookEventId.trim();
+    if (!clean) return null;
+    if (useMongo()) {
+      const d: any = await Models.Payment.findOne({ webhookEventId: clean }).lean();
+      if (!d) return null;
+      return {
+        id: String(d._id),
+        orderId: d.orderId ? String(d.orderId) : undefined,
+        orderNumber: d.orderNumber,
+        paymentRef: d.paymentRef,
+        userId: String(d.userId),
+        provider: d.provider,
+        mode: d.mode === 'live' ? 'live' : 'test',
+        providerOrderId: d.providerOrderId,
+        providerPaymentId: d.providerPaymentId,
+        amountPaise: Number(d.amountPaise || 0),
+        currency: d.currency || 'INR',
+        status: d.status,
+        method: d.method,
+        vpa: d.vpa,
+        verifiedVia: d.verifiedVia,
+        signatureVerified: Boolean(d.signatureVerified),
+        webhookEventId: d.webhookEventId,
+        rawEventType: d.rawEventType,
+        failureReason: d.failureReason,
+        createdAt: new Date(d.createdAt).toISOString(),
+        updatedAt: new Date(d.updatedAt).toISOString(),
+      };
+    }
+    return mem.payments.find((p) => p.webhookEventId === clean) || null;
+  },
+
+  async listPaymentsByUser(userId: string): Promise<StoredPayment[]> {
+    if (useMongo() && /^[a-f0-9]{24}$/i.test(userId)) {
+      const docs: any[] = await Models.Payment.find({ userId }).sort({ createdAt: -1 }).limit(100).lean();
+      return docs.map((d) => ({
+        id: String(d._id),
+        orderId: d.orderId ? String(d.orderId) : undefined,
+        orderNumber: d.orderNumber,
+        paymentRef: d.paymentRef,
+        userId: String(d.userId),
+        provider: d.provider,
+        mode: d.mode === 'live' ? 'live' : 'test',
+        providerOrderId: d.providerOrderId,
+        providerPaymentId: d.providerPaymentId,
+        amountPaise: Number(d.amountPaise || 0),
+        currency: d.currency || 'INR',
+        status: d.status,
+        method: d.method,
+        vpa: d.vpa,
+        verifiedVia: d.verifiedVia,
+        signatureVerified: Boolean(d.signatureVerified),
+        failureReason: d.failureReason,
+        createdAt: new Date(d.createdAt).toISOString(),
+        updatedAt: new Date(d.updatedAt).toISOString(),
+      }));
+    }
+    return mem.payments.filter((p) => p.userId === userId).slice(0, 100);
+  },
+
+  async listAllPayments(): Promise<StoredPayment[]> {
+    if (useMongo()) {
+      const docs: any[] = await Models.Payment.find({}).sort({ createdAt: -1 }).limit(200).lean();
+      return docs.map((d) => ({
+        id: String(d._id),
+        orderId: d.orderId ? String(d.orderId) : undefined,
+        orderNumber: d.orderNumber,
+        paymentRef: d.paymentRef,
+        userId: String(d.userId),
+        provider: d.provider,
+        mode: d.mode === 'live' ? 'live' : 'test',
+        providerOrderId: d.providerOrderId,
+        providerPaymentId: d.providerPaymentId,
+        amountPaise: Number(d.amountPaise || 0),
+        currency: d.currency || 'INR',
+        status: d.status,
+        method: d.method,
+        vpa: d.vpa,
+        verifiedVia: d.verifiedVia,
+        signatureVerified: Boolean(d.signatureVerified),
+        webhookEventId: d.webhookEventId,
+        rawEventType: d.rawEventType,
+        failureReason: d.failureReason,
+        createdAt: new Date(d.createdAt).toISOString(),
+        updatedAt: new Date(d.updatedAt).toISOString(),
+      }));
+    }
+    return [...mem.payments].slice(0, 200);
   },
 
   async updateOrderStatus(id: string, status: string, note: string, extra?: Partial<StoredOrder>) {

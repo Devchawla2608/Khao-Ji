@@ -248,6 +248,9 @@ export interface Order {
   pricing: CartState['bill'];
   paymentMethod: string;
   paymentStatus: string;
+  paymentMode?: 'test' | 'live';
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
   utrReference?: string;
   etaMinutes: number;
   deliveryOtp?: string;
@@ -289,6 +292,8 @@ export interface HealthInfo {
     mongodb: boolean;
     directUpi: boolean;
     razorpay?: boolean;
+    razorpayMode?: 'test' | 'live' | null;
+    razorpayWebhookConfigured?: boolean;
     autoVerifyPayments?: boolean;
     cloudinary: boolean;
     fcm: boolean;
@@ -301,4 +306,26 @@ export interface HealthInfo {
     merchantId: string;
     merchantName: string;
   };
+}
+
+export interface PaymentTransaction {
+  id: string;
+  orderId?: string;
+  orderNumber?: string;
+  paymentRef?: string;
+  userId: string;
+  provider: 'RAZORPAY' | 'DIRECT_UPI' | 'COD' | 'ADMIN_COUPON';
+  mode: 'test' | 'live';
+  providerOrderId?: string;
+  providerPaymentId?: string;
+  amountPaise: number;
+  currency: string;
+  status: 'CREATED' | 'AUTHORIZED' | 'CAPTURED' | 'FAILED' | 'REFUNDED';
+  method?: string;
+  vpa?: string;
+  verifiedVia?: 'SIGNATURE' | 'WEBHOOK' | 'POLL' | 'ADMIN';
+  signatureVerified?: boolean;
+  failureReason?: string;
+  createdAt: string;
+  updatedAt: string;
 }

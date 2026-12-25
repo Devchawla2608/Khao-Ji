@@ -21,6 +21,25 @@ import type { Address, Coupon, Order } from '../lib/types';
 import { DietMark } from '../components/UI';
 import { PlaceAutocompleteInput } from '../components/GoogleMapView';
 import { buildUpiUri, UpiQrPreview } from '../components/UpiPaymentCard';
+import { loadRazorpayCheckout } from '../lib/razorpay';
+
+interface RazorpayOrderResponse {
+  paymentRef: string;
+  keyId: string;
+  orderId: string;
+  amount: number;
+  amountRupees: number;
+  currency: string;
+  mode: 'test' | 'live';
+  merchantName: string;
+  restaurantName: string;
+  prefill: {
+    name?: string;
+    email?: string;
+    contact?: string;
+  };
+  expiresAt: string;
+}
 
 interface UpiIntentResponse {
   paymentRef: string;
@@ -96,6 +115,8 @@ export function CartCheckoutPage() {
   const [upiCollectSending, setUpiCollectSending] = useState(false);
   const [upiCollectMsg, setUpiCollectMsg] = useState('');
   const [upiCollectError, setUpiCollectError] = useState('');
+  const [launchingRazorpay, setLaunchingRazorpay] = useState(false);
+  const [verifyingRazorpay, setVerifyingRazorpay] = useState(false);
   const autoSubmittedRef = useRef<string | null>(null);
 
   // Manual address form for checkout
@@ -146,6 +167,7 @@ export function CartCheckoutPage() {
 
   const directUpiReady = Boolean(health?.upi?.configured);
   const razorpayReady = Boolean(health?.integrations?.razorpay);
+  const razorpayMode = health?.integrations?.razorpayMode || null;
   const gatewayReady = razorpayReady || directUpiReady;
   const maxLoyaltyDiscount =
     user && user.loyaltyPoints > 0
@@ -270,9 +292,9 @@ export function CartCheckoutPage() {
     [fulfillment, contactless, useLoyaltyPoints, maxLoyaltyDiscount, scheduledFor, refreshCart, refreshUser, toast, navigate, selectedAddressId, savedAddresses, addrName, addrPhone, addrHouse, addrStreet, addrLandmark, addrInstructions, location]
   );
 
-  // Automatic status polling while on Step 2 waiting for UPI payment confirmation
+  // Automatic status polling while on Step 2 waiting for UPI payment confirmation (also syncs webhook-confirmed orders)
   useEffect(() => {
-    if (step !== 'payment' || !intent || intent.gatewayMode === 'admin_free' || payStatus !== 'PENDING') {
+    if (step !== 'payment' || !intent || intent.gatewayMode === 'admin_free' || payStatus !== 'PENDING' || verifyingRazorpay) {
       return;
     }
     let cancelled = false;
@@ -281,12 +303,23 @@ export function CartCheckoutPage() {
         const statusRes = await apiFetch<{
           status: 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED';
           gatewayPaymentId?: string | null;
+          orderId?: string | null;
+          failureReason?: string | null;
         }>(`/api/payments/status/${encodeURIComponent(intent.paymentRef)}`);
         if (cancelled) return;
         setPayStatus(statusRes.status);
+        if (statusRes.status === 'FAILED' && statusRes.failureReason) {
+          setError(statusRes.failureReason);
+        }
         if (statusRes.status === 'PAID' && autoSubmittedRef.current !== intent.paymentRef) {
           autoSubmittedRef.current = intent.paymentRef;
-          await finalizeOrder(intent, 'DIRECT_UPI');
+          if (statusRes.orderId) {
+            await Promise.all([refreshCart(), useLoyaltyPoints ? refreshUser() : Promise.resolve()]);
+            toast('Payment verified! Your order is confirmed.', 'success');
+            navigate(`/orders/${statusRes.orderId}`);
+          } else {
+            await finalizeOrder(intent, 'DIRECT_UPI');
+          }
         }
       } catch {
         // retry on next interval
@@ -297,7 +330,7 @@ export function CartCheckoutPage() {
       cancelled = true;
       clearInterval(interval);
     };
-  }, [step, intent, payStatus, finalizeOrder]);
+  }, [step, intent, payStatus, verifyingRazorpay, finalizeOrder, refreshCart, refreshUser, useLoyaltyPoints, toast, navigate]);
 
   // Countdown timer for QR expiry
   useEffect(() => {
@@ -372,6 +405,191 @@ export function CartCheckoutPage() {
     }
   };
 
+  const handleOpenRazorpayCheckout = useCallback(
+    async (activePaymentRef?: string) => {
+      const { payload: addressPayload, error: addrErr } = buildAddressPayload();
+      if (addrErr) {
+        setError(addrErr);
+        return;
+      }
+
+      setLaunchingRazorpay(true);
+      setError('');
+      try {
+        const sdkLoaded = await loadRazorpayCheckout();
+        if (!sdkLoaded || !window.Razorpay) {
+          throw new Error('Could not load Razorpay Checkout. Check your internet connection and try again.');
+        }
+
+        const rzpOrder = await apiFetch<RazorpayOrderResponse>('/api/payments/razorpay/order', {
+          method: 'POST',
+          body: JSON.stringify({
+            paymentRef: activePaymentRef || intent?.paymentRef,
+            fulfillmentType: fulfillment,
+            useLoyaltyPoints: useLoyaltyPoints && maxLoyaltyDiscount > 0,
+            contactlessDelivery: contactless,
+            scheduledFor: scheduledFor || undefined,
+            address: addressPayload,
+          }),
+        });
+
+        // Ensure Step 2 intent metadata matches the active Razorpay session
+        setIntent((prev) =>
+          prev
+            ? { ...prev, paymentRef: rzpOrder.paymentRef, gatewayMode: 'razorpay' }
+            : {
+                paymentRef: rzpOrder.paymentRef,
+                payableAmount: rzpOrder.amountRupees,
+                loyaltyDiscount: appliedLoyaltyDiscount,
+                couponCode: cart.couponCode,
+                bill: cart.bill,
+                merchantId: health?.upi?.merchantId || '',
+                merchantName: rzpOrder.merchantName,
+                restaurantName: rzpOrder.restaurantName,
+                gatewayMode: 'razorpay',
+                expiresAt: rzpOrder.expiresAt,
+                autoVerifySupported: true,
+              }
+        );
+        setPayStatus('PENDING');
+
+        const rzp = new window.Razorpay({
+          key: rzpOrder.keyId,
+          amount: rzpOrder.amount,
+          currency: rzpOrder.currency,
+          name: rzpOrder.merchantName || 'Khao Ji',
+          description: `Order from ${rzpOrder.restaurantName} (${rzpOrder.paymentRef})`,
+          order_id: rzpOrder.orderId,
+          prefill: rzpOrder.prefill,
+          notes: {
+            paymentRef: rzpOrder.paymentRef,
+            mode: rzpOrder.mode,
+          },
+          theme: {
+            color: '#D9480F',
+          },
+          method: {
+            upi: true,
+            card: false,
+            netbanking: false,
+            wallet: false,
+            emi: false,
+            paylater: false,
+          },
+          modal: {
+            backdropclose: false,
+            escape: true,
+            ondismiss: () => {
+              setLaunchingRazorpay(false);
+              toast('Payment cancelled — your order has not been placed.', 'info');
+            },
+          },
+          handler: async (response) => {
+            setLaunchingRazorpay(false);
+            setVerifyingRazorpay(true);
+            setError('');
+            try {
+              const verifyRes = await apiFetch<{
+                verified: boolean;
+                order?: Order;
+                requiresOrderSubmit?: boolean;
+              }>('/api/payments/razorpay/verify', {
+                method: 'POST',
+                body: JSON.stringify({
+                  paymentRef: rzpOrder.paymentRef,
+                  razorpay_order_id: response.razorpay_order_id,
+                  razorpay_payment_id: response.razorpay_payment_id,
+                  razorpay_signature: response.razorpay_signature,
+                }),
+              });
+
+              if (!verifyRes.verified) {
+                throw new Error('Payment verification failed. Please do not retry if money was debited — check status.');
+              }
+
+              autoSubmittedRef.current = rzpOrder.paymentRef;
+              setPayStatus('PAID');
+
+              if (verifyRes.order) {
+                await Promise.all([refreshCart(), useLoyaltyPoints ? refreshUser() : Promise.resolve()]);
+                toast(
+                  `Payment verified! Order ${verifyRes.order.orderNumber} confirmed.`,
+                  'success'
+                );
+                navigate(`/orders/${verifyRes.order.id}`);
+              } else {
+                const fallbackOrder = await apiFetch<{ order: Order }>('/api/orders/checkout', {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    fulfillmentType: fulfillment,
+                    paymentMethod: 'RAZORPAY_UPI',
+                    paymentRef: rzpOrder.paymentRef,
+                    contactlessDelivery: contactless,
+                    useLoyaltyPoints: useLoyaltyPoints && maxLoyaltyDiscount > 0,
+                    scheduledFor: scheduledFor || undefined,
+                    address: addressPayload,
+                  }),
+                });
+                await Promise.all([refreshCart(), useLoyaltyPoints ? refreshUser() : Promise.resolve()]);
+                toast(`Payment verified! Order ${fallbackOrder.order.orderNumber} confirmed.`, 'success');
+                navigate(`/orders/${fallbackOrder.order.id}`);
+              }
+            } catch (err) {
+              setPayStatus('PENDING');
+              setError(
+                err instanceof Error
+                  ? err.message
+                  : 'Unable to verify payment signature. Order was not confirmed.'
+              );
+            } finally {
+              setVerifyingRazorpay(false);
+            }
+          },
+        });
+
+        rzp.on('payment.failed', (resp) => {
+          setLaunchingRazorpay(false);
+          setPayStatus('FAILED');
+          const desc =
+            resp?.error?.description ||
+            'Payment failed or was declined by your UPI app. Your order was not confirmed.';
+          setError(desc);
+          toast('Payment failed — please retry.', 'error');
+        });
+
+        rzp.open();
+      } catch (err) {
+        setLaunchingRazorpay(false);
+        setError(err instanceof Error ? err.message : 'Unable to launch Razorpay Checkout.');
+      }
+    },
+    [
+      intent?.paymentRef,
+      fulfillment,
+      useLoyaltyPoints,
+      maxLoyaltyDiscount,
+      contactless,
+      scheduledFor,
+      appliedLoyaltyDiscount,
+      cart.couponCode,
+      cart.bill,
+      health?.upi?.merchantId,
+      refreshCart,
+      refreshUser,
+      toast,
+      navigate,
+      selectedAddressId,
+      savedAddresses,
+      addrName,
+      addrPhone,
+      addrHouse,
+      addrStreet,
+      addrLandmark,
+      addrInstructions,
+      location,
+    ]
+  );
+
   const handleManualCheckStatus = async () => {
     if (!intent) return;
     setCheckingStatus(true);
@@ -379,11 +597,18 @@ export function CartCheckoutPage() {
     try {
       const statusRes = await apiFetch<{
         status: 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED';
+        orderId?: string | null;
       }>(`/api/payments/status/${encodeURIComponent(intent.paymentRef)}`);
       setPayStatus(statusRes.status);
       if (statusRes.status === 'PAID' && autoSubmittedRef.current !== intent.paymentRef) {
         autoSubmittedRef.current = intent.paymentRef;
-        await finalizeOrder(intent, 'DIRECT_UPI');
+        if (statusRes.orderId) {
+          await Promise.all([refreshCart(), useLoyaltyPoints ? refreshUser() : Promise.resolve()]);
+          toast('Payment verified! Your order is confirmed.', 'success');
+          navigate(`/orders/${statusRes.orderId}`);
+        } else {
+          await finalizeOrder(intent, 'DIRECT_UPI');
+        }
       } else if (statusRes.status === 'PENDING') {
         toast('Still waiting for bank/gateway confirmation.', 'info');
       }
@@ -623,6 +848,16 @@ export function CartCheckoutPage() {
                 {submitting ? 'Placing Order…' : 'Place Free Admin Order · ₹0'}
               </button>
             </div>
+          ) : verifyingRazorpay ? (
+            <div className="p-8 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-center space-y-2.5">
+              <Loader2 className="w-9 h-9 text-[#D9480F] animate-spin mx-auto" />
+              <p className="font-display text-lg font-semibold text-zinc-900 dark:text-zinc-100">
+                Verifying your payment securely…
+              </p>
+              <p className="text-xs text-zinc-600 dark:text-zinc-400">
+                Confirming Razorpay signature on our server before placing your order. Please keep this tab open.
+              </p>
+            </div>
           ) : payStatus === 'PAID' ? (
             <div className="p-6 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-center space-y-2">
               <CheckCircle2 className="w-10 h-10 text-emerald-600 dark:text-emerald-400 mx-auto" />
@@ -636,6 +871,60 @@ export function CartCheckoutPage() {
             </div>
           ) : (
             <>
+              {/* Primary Razorpay Checkout (UPI) Panel when Razorpay keys are configured */}
+              {razorpayReady && (
+                <div className="p-5 rounded-xl bg-gradient-to-br from-[#D9480F]/5 via-white to-orange-50/60 dark:from-[#D9480F]/15 dark:via-zinc-950 dark:to-zinc-900 border border-[#D9480F]/30 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 flex flex-wrap items-center gap-2">
+                        <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                        <span>Razorpay Checkout — UPI</span>
+                        {razorpayMode === 'test' && (
+                          <span className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide rounded bg-amber-100 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-700">
+                            Test Mode
+                          </span>
+                        )}
+                      </p>
+                      <p className="text-xs text-zinc-600 dark:text-zinc-400">
+                        Opens the secure Razorpay payment sheet for UPI. Your order is confirmed only after server-side signature verification.
+                      </p>
+                    </div>
+                  </div>
+
+                  {razorpayMode === 'test' && (
+                    <div className="px-3 py-2 rounded-lg bg-amber-50/90 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-[11px] text-amber-900 dark:text-amber-200">
+                      <strong>Test UPI IDs:</strong> use <span className="font-mono font-semibold">success@razorpay</span> to simulate a verified payment or <span className="font-mono font-semibold">failure@razorpay</span> to test failure handling.
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      disabled={launchingRazorpay || verifyingRazorpay || submitting}
+                      onClick={() => handleOpenRazorpayCheckout(intent.paymentRef)}
+                      className="inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] disabled:opacity-60 rounded-lg transition-colors shadow-sm"
+                    >
+                      {launchingRazorpay ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          Opening Razorpay…
+                        </>
+                      ) : (
+                        <>
+                          <Lock className="w-4 h-4" />
+                          Pay {formatINR(intent.payableAmount)} via Razorpay UPI
+                        </>
+                      )}
+                    </button>
+                    {payStatus === 'FAILED' && (
+                      <span className="text-xs font-medium text-red-700 dark:text-red-400">
+                        Previous attempt failed — click to retry.
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Auto-verification status strip */}
               <div
                 className={`p-3.5 rounded-lg border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
@@ -671,6 +960,7 @@ export function CartCheckoutPage() {
                 )}
               </div>
 
+              {(intent.qrImageUrl || intent.merchantId) && (
               <div className="flex flex-col sm:flex-row gap-6 items-center sm:items-start">
                 <UpiQrPreview
                   merchantId={intent.merchantId}
@@ -810,6 +1100,7 @@ export function CartCheckoutPage() {
                   )}
                 </div>
               </div>
+              )}
             </>
           )}
 
@@ -1040,7 +1331,7 @@ export function CartCheckoutPage() {
           <label
             className={`flex items-start gap-3 p-3.5 rounded-lg border cursor-pointer ${
               paymentMethod === 'DIRECT_UPI'
-                ? directUpiReady
+                ? gatewayReady
                   ? 'border-[#D9480F] bg-[#D9480F]/5'
                   : 'border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/20'
                 : 'border-zinc-200 dark:border-zinc-700'
@@ -1054,13 +1345,18 @@ export function CartCheckoutPage() {
               className="mt-1 accent-[#D9480F]"
             />
             <div>
-              <p className="text-sm font-medium flex items-center gap-1.5">
+              <p className="text-sm font-medium flex flex-wrap items-center gap-1.5">
                 <Lock className="w-3.5 h-3.5 text-[#D9480F]" />
-                UPI — Scan QR or Pay via UPI ID
+                <span>{razorpayReady ? 'UPI via Razorpay Checkout' : 'UPI — Scan QR or Pay via UPI ID'}</span>
+                {razorpayReady && razorpayMode === 'test' && (
+                  <span className="px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide rounded bg-amber-100 dark:bg-amber-900/50 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-700">
+                    Test Mode
+                  </span>
+                )}
               </p>
               <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5">
                 {razorpayReady
-                  ? 'Scan the dynamic QR on the next step — payment is verified automatically with no transaction number required.'
+                  ? 'Pay securely with Razorpay UPI Checkout or dynamic QR — verified automatically on our server before confirming your order.'
                   : directUpiReady
                   ? `Pay securely to ${health?.upi.merchantId} on the next step — no UTR input required.`
                   : isAdmin
