@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, LocateFixed, Search } from 'lucide-react';
+import { AlertTriangle, ArrowRight, LocateFixed, Search } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { useApp } from '../context/AppContext';
 import { apiFetch, formatINR } from '../lib/api';
@@ -9,7 +9,7 @@ import { DietMark, FoodImage, RestaurantCard, SkeletonCard } from '../components
 const HERO_IMG = '/src/assets/images/hero_indian_feast_1798108474693.jpg';
 
 export function HomePage() {
-  const { navigate, location, detectGpsLocation, favorites, toggleFavorite, addToCart, health } =
+  const { navigate, location, setLocation, detectGpsLocation, favorites, toggleFavorite, addToCart, health } =
     useApp();
   const [restaurants, setRestaurants] = useState<Restaurant[]>([]);
   const [cuisines, setCuisines] = useState<string[]>([]);
@@ -43,8 +43,44 @@ export function HomePage() {
     navigate(q ? `/search?q=${encodeURIComponent(q)}` : '/search');
   };
 
+  const isLocationUnserviceable =
+    !loading && restaurants.length > 0 && restaurants.every((r) => !r.serviceable);
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-12 space-y-16">
+      {isLocationUnserviceable && (
+        <div
+          role="alert"
+          className="p-4 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div className="text-sm">
+              <p className="font-semibold">
+                This location ({location.label}) is not serviceable
+              </p>
+              <p className="text-xs text-amber-800 dark:text-amber-200 mt-0.5">
+                All kitchens are currently outside the delivery radius from {location.label}. We currently deliver in {health?.serviceArea.city || 'Anupgarh'}.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              setLocation({
+                label: health?.serviceArea.city || 'Anupgarh',
+                lat: health?.serviceArea.center.lat || 29.1903,
+                lng: health?.serviceArea.center.lng || 73.2089,
+                source: 'manual',
+              })
+            }
+            className="px-3.5 py-2 text-xs font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] rounded-lg whitespace-nowrap shrink-0"
+          >
+            Switch to {health?.serviceArea.city || 'Anupgarh'}
+          </button>
+        </div>
+      )}
+
       {/* 1. Split Hero with Balanced 2-Column Geometry */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-stretch">
         <div className="lg:col-span-6 flex flex-col justify-center">

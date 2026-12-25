@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { APIProvider } from '@vis.gl/react-google-maps';
 import { AppProvider, useApp } from './context/AppContext';
 import { Layout } from './components/Layout';
@@ -14,13 +14,41 @@ import { ProfileAddressesPage } from './pages/ProfileAddressesPage';
 import { PortalPage } from './pages/PortalPage';
 import { RestaurantDashboardPage } from './pages/RestaurantDashboardPage';
 import { DeliveryDashboardPage } from './pages/DeliveryDashboardPage';
+import { getPartnerTypeForUser } from './lib/types';
 
 const MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
 
+function isPartnerAllowedPath(path: string, partnerType: 'RESTAURANT' | 'DELIVERY'): boolean {
+  if (path === '/profile' || path === '/login' || path === '/register') return true;
+  if (partnerType === 'RESTAURANT') return path.startsWith('/restaurant-dashboard');
+  return path.startsWith('/delivery-dashboard');
+}
+
 function AppRouter() {
-  const { path } = useApp();
+  const { path, user, navigate } = useApp();
+  const partnerType = getPartnerTypeForUser(user);
+  const partnerHome =
+    partnerType === 'RESTAURANT'
+      ? '/restaurant-dashboard'
+      : partnerType === 'DELIVERY'
+      ? '/delivery-dashboard'
+      : null;
+
+  useEffect(() => {
+    if (partnerType && partnerHome && !isPartnerAllowedPath(path, partnerType)) {
+      if (window.location.pathname !== partnerHome) {
+        window.history.replaceState({}, '', partnerHome);
+      }
+      navigate(partnerHome);
+    }
+  }, [partnerType, partnerHome, path, navigate]);
 
   const renderRoute = () => {
+    // Keep Restaurant & Delivery users strictly on their partner dashboards (never the customer shopping home page)
+    if (partnerType && !isPartnerAllowedPath(path, partnerType)) {
+      return partnerType === 'RESTAURANT' ? <RestaurantDashboardPage /> : <DeliveryDashboardPage />;
+    }
+
     if (path === '/' || path === '') return <HomePage />;
     if (path === '/restaurants') return <RestaurantsPage />;
     if (path.startsWith('/restaurants/')) {

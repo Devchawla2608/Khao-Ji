@@ -1,5 +1,6 @@
 import { APP_CONFIG } from '../config.ts';
 import { getMongoStatus } from './connect.ts';
+import { Models } from '../models/index.ts';
 import { DEMO_RESTAURANTS } from './seedData.ts';
 import { mem, type StoredOrder, type StoredUser } from './store.ts';
 import { DeliveryPortalStore } from './deliveryPortalStore.ts';
@@ -49,93 +50,26 @@ const DEMO_IDS = {
   DELIVERY_PARTNER: 'demo-user-delivery',
 };
 
-function ensureUser(user: StoredUser): StoredUser {
+/**
+ * Enabled by default so deployed preview links also show the 3 non-admin demo accounts.
+ * Set env DISABLE_DEMO_ACCOUNTS=true to disable them in production.
+ */
+export function areDemoAccountsEnabled(): boolean {
+  return String(process.env.DISABLE_DEMO_ACCOUNTS || '').toLowerCase() !== 'true';
+}
+
+function ensureMemUser(user: StoredUser): StoredUser {
   const existing = mem.users.find((u) => u.id === user.id);
   if (existing) return existing;
   mem.users.push(user);
   return user;
 }
 
-/**
- * Populates ephemeral in-memory dummy accounts and realistic sample orders
- * STRICTLY when MongoDB is NOT connected (local/preview sandbox only).
- */
-export function ensureDemoPreviewUsers(roleKey: DemoAccountKey): StoredUser | null {
-  if (getMongoStatus().connected) return null;
-
-  const nowIso = new Date().toISOString();
-  const customer = ensureUser({
-    id: DEMO_IDS.CUSTOMER,
-    name: 'Aarav Sharma (Demo)',
-    email: 'customer.demo@khaoji.local',
-    phone: '9876543210',
-    role: 'CUSTOMER',
-    isVerified: true,
-    referralCode: 'KJDEMO01',
-    loyaltyPoints: 240,
-    notificationSettings: {
-      orderUpdates: true,
-      promotions: true,
-      securityAlerts: true,
-      pushEnabled: true,
-    },
-    createdAt: nowIso,
-  });
-
-  const owner = ensureUser({
-    id: DEMO_IDS.RESTAURANT_OWNER,
-    name: 'Priya Verma (Demo)',
-    email: 'owner.demo@khaoji.local',
-    phone: '9876543211',
-    role: 'RESTAURANT_OWNER',
-    isVerified: true,
-    referralCode: 'KJOWNR01',
-    loyaltyPoints: 0,
-    notificationSettings: {
-      orderUpdates: true,
-      promotions: false,
-      securityAlerts: true,
-      pushEnabled: true,
-    },
-    createdAt: nowIso,
-  });
-
-  const rider = ensureUser({
-    id: DEMO_IDS.DELIVERY_PARTNER,
-    name: 'Rohan Singh (Demo)',
-    email: 'rider.demo@khaoji.local',
-    phone: '9876543212',
-    role: 'DELIVERY_PARTNER',
-    isVerified: true,
-    referralCode: 'KJRD0001',
-    loyaltyPoints: 0,
-    notificationSettings: {
-      orderUpdates: true,
-      promotions: false,
-      securityAlerts: true,
-      pushEnabled: true,
-    },
-    createdAt: nowIso,
-  });
-
-  // Link primary demo restaurant to the demo Restaurant Owner
-  const primaryRest = DEMO_RESTAURANTS[0];
-  if (primaryRest) {
-    primaryRest.ownerUserId = owner.id;
-    primaryRest.isApproved = true;
-    primaryRest.isOpen = true;
-  }
-
-  // Keep demo Delivery Partner online by default so requests appear right away
-  if (mem.partnerOnline[rider.id] === undefined) {
-    mem.partnerOnline[rider.id] = true;
-  }
-
-  // Populate rich delivery partner profile once
-  const existingProfile = DeliveryPortalStore.getProfile(rider.id);
+function seedRiderPortalProfile(userId: string, name: string) {
+  const existingProfile = DeliveryPortalStore.getProfile(userId);
   if (!existingProfile.vehicleNumber) {
-    DeliveryPortalStore.updateProfile(rider.id, {
-      fullName: rider.name,
+    DeliveryPortalStore.updateProfile(userId, {
+      fullName: name,
       dob: '1997-04-12',
       gender: 'MALE',
       emergencyContactName: 'Sunita Singh',
@@ -163,14 +97,161 @@ export function ensureDemoPreviewUsers(roleKey: DemoAccountKey): StoredUser | nu
       preferredEndTime: '22:00',
       preferredZones: ['Main Market & Central Area', 'Station Road'],
     });
-    DeliveryPortalStore.updateProfile(rider.id, { sensitiveChangePendingVerification: false });
-    DeliveryPortalStore.setAvailability(rider.id, 'ONLINE');
-    DeliveryPortalStore.completeTrainingModule(rider.id, 'accept_orders');
-    DeliveryPortalStore.completeTrainingModule(rider.id, 'collect_orders');
-    DeliveryPortalStore.completeTrainingModule(rider.id, 'verify_pickups');
+    DeliveryPortalStore.updateProfile(userId, { sensitiveChangePendingVerification: false });
+    DeliveryPortalStore.setAvailability(userId, 'ONLINE');
+    DeliveryPortalStore.completeTrainingModule(userId, 'accept_orders');
+    DeliveryPortalStore.completeTrainingModule(userId, 'collect_orders');
+    DeliveryPortalStore.completeTrainingModule(userId, 'verify_pickups');
   }
+}
 
-  // Saved customer address
+function buildSampleOrdersMeta(now: number, restLng: number, restLat: number) {
+  const addrSnap = (offset = 0.014) => ({
+    label: 'Home',
+    recipientName: 'Aarav Sharma',
+    phone: '9876543210',
+    fullAddress: `42 Shanti Enclave, Station Road, ${APP_CONFIG.cityName}`,
+    landmark: 'Opposite Central Park',
+    deliveryInstructions: 'Ring bell once.',
+    location: { type: 'Point' as const, coordinates: [restLng + offset, restLat + offset * 0.8] as [number, number] },
+  });
+
+  return [
+    {
+      orderNumber: 'KJ-DEMO-101',
+      status: 'PLACED',
+      assignRider: false,
+      otp: undefined as string | undefined,
+      offset: 0.012,
+      paymentMethod: 'DIRECT_UPI' as const,
+      paymentStatus: 'PAID',
+      createdAgoMs: 3 * 60_000,
+      updatedAgoMs: 3 * 60_000,
+      item: { name: 'Paneer Butter Masala Thali', unitPrice: 280, quantity: 1, lineTotal: 280, isVeg: true },
+      pricing: { subtotal: 300, packagingFee: 20, deliveryFee: 35, platformFee: 5, taxAmount: 15, discountAmount: 0, grandTotal: 375 },
+      addrSnap: addrSnap(0.012),
+    },
+    {
+      orderNumber: 'KJ-DEMO-102',
+      status: 'PREPARING',
+      assignRider: false,
+      otp: undefined as string | undefined,
+      offset: 0.018,
+      paymentMethod: 'DIRECT_UPI' as const,
+      paymentStatus: 'PAID',
+      createdAgoMs: 14 * 60_000,
+      updatedAgoMs: 9 * 60_000,
+      item: { name: 'Dal Makhani & Jeera Rice', unitPrice: 240, quantity: 2, lineTotal: 480, isVeg: true },
+      pricing: { subtotal: 480, packagingFee: 25, deliveryFee: 40, platformFee: 5, taxAmount: 24, discountAmount: 0, grandTotal: 574 },
+      addrSnap: addrSnap(0.018),
+    },
+    {
+      orderNumber: 'KJ-DEMO-103',
+      status: 'READY',
+      assignRider: false,
+      otp: undefined as string | undefined,
+      offset: 0.016,
+      paymentMethod: 'COD' as const,
+      paymentStatus: 'PENDING',
+      createdAgoMs: 22 * 60_000,
+      updatedAgoMs: 2 * 60_000,
+      item: { name: 'Tandoori Platter', unitPrice: 360, quantity: 1, lineTotal: 360, isVeg: true },
+      pricing: { subtotal: 360, packagingFee: 20, deliveryFee: 45, platformFee: 5, taxAmount: 18, discountAmount: 0, grandTotal: 448 },
+      addrSnap: addrSnap(0.016),
+    },
+    {
+      orderNumber: 'KJ-DEMO-104',
+      status: 'ON_THE_WAY',
+      assignRider: true,
+      otp: '4821',
+      offset: 0.022,
+      paymentMethod: 'DIRECT_UPI' as const,
+      paymentStatus: 'PAID',
+      createdAgoMs: 28 * 60_000,
+      updatedAgoMs: 5 * 60_000,
+      item: { name: 'Amritsari Kulcha Combo', unitPrice: 220, quantity: 2, lineTotal: 440, isVeg: true },
+      pricing: { subtotal: 440, packagingFee: 20, deliveryFee: 50, platformFee: 5, taxAmount: 22, discountAmount: 40, grandTotal: 497 },
+      addrSnap: addrSnap(0.022),
+    },
+    {
+      orderNumber: 'KJ-DEMO-105',
+      status: 'DELIVERED',
+      assignRider: true,
+      otp: undefined as string | undefined,
+      offset: 0.015,
+      paymentMethod: 'DIRECT_UPI' as const,
+      paymentStatus: 'PAID',
+      createdAgoMs: 3 * 3600_000,
+      updatedAgoMs: 2.5 * 3600_000,
+      item: { name: 'Kadhai Paneer & 3 Roti', unitPrice: 260, quantity: 2, lineTotal: 520, isVeg: true },
+      pricing: { subtotal: 520, packagingFee: 20, deliveryFee: 45, platformFee: 5, taxAmount: 26, discountAmount: 0, grandTotal: 616 },
+      addrSnap: addrSnap(0.015),
+    },
+    {
+      orderNumber: 'KJ-DEMO-106',
+      status: 'DELIVERED',
+      assignRider: true,
+      otp: undefined as string | undefined,
+      offset: 0.02,
+      paymentMethod: 'DIRECT_UPI' as const,
+      paymentStatus: 'PAID',
+      createdAgoMs: 26 * 3600_000,
+      updatedAgoMs: 25.5 * 3600_000,
+      item: { name: 'Family North Indian Feast', unitPrice: 680, quantity: 1, lineTotal: 680, isVeg: true },
+      pricing: { subtotal: 680, packagingFee: 30, deliveryFee: 55, platformFee: 5, taxAmount: 34, discountAmount: 50, grandTotal: 754 },
+      addrSnap: addrSnap(0.02),
+    },
+  ].map((row) => ({ ...row, createdAt: new Date(now - row.createdAgoMs), updatedAt: new Date(now - row.updatedAgoMs) }));
+}
+
+function ensureInMemoryDemoUsers(roleKey: DemoAccountKey): StoredUser {
+  const nowIso = new Date().toISOString();
+  const customer = ensureMemUser({
+    id: DEMO_IDS.CUSTOMER,
+    name: 'Aarav Sharma (Demo)',
+    email: 'customer.demo@khaoji.local',
+    phone: '9876543210',
+    role: 'CUSTOMER',
+    isVerified: true,
+    referralCode: 'KJDEMO01',
+    loyaltyPoints: 240,
+    notificationSettings: { orderUpdates: true, promotions: true, securityAlerts: true, pushEnabled: true },
+    createdAt: nowIso,
+  });
+  const owner = ensureMemUser({
+    id: DEMO_IDS.RESTAURANT_OWNER,
+    name: 'Priya Verma (Demo)',
+    email: 'owner.demo@khaoji.local',
+    phone: '9876543211',
+    role: 'RESTAURANT_OWNER',
+    isVerified: true,
+    referralCode: 'KJOWNR01',
+    loyaltyPoints: 0,
+    notificationSettings: { orderUpdates: true, promotions: false, securityAlerts: true, pushEnabled: true },
+    createdAt: nowIso,
+  });
+  const rider = ensureMemUser({
+    id: DEMO_IDS.DELIVERY_PARTNER,
+    name: 'Rohan Singh (Demo)',
+    email: 'rider.demo@khaoji.local',
+    phone: '9876543212',
+    role: 'DELIVERY_PARTNER',
+    isVerified: true,
+    referralCode: 'KJRD0001',
+    loyaltyPoints: 0,
+    notificationSettings: { orderUpdates: true, promotions: false, securityAlerts: true, pushEnabled: true },
+    createdAt: nowIso,
+  });
+
+  const primaryRest = DEMO_RESTAURANTS[0];
+  if (primaryRest) {
+    primaryRest.ownerUserId = owner.id;
+    primaryRest.isApproved = true;
+    primaryRest.isOpen = true;
+  }
+  if (mem.partnerOnline[rider.id] === undefined) mem.partnerOnline[rider.id] = true;
+  seedRiderPortalProfile(rider.id, rider.name);
+
   if (!mem.addresses.some((a) => a.userId === customer.id)) {
     const [lng, lat] = primaryRest
       ? primaryRest.location.coordinates
@@ -195,8 +276,7 @@ export function ensureDemoPreviewUsers(roleKey: DemoAccountKey): StoredUser | nu
     });
   }
 
-  // Seed realistic sample orders across every lifecycle stage once
-  if (primaryRest && !mem.orders.some((o) => o.id.startsWith('demo-ord-'))) {
+  if (primaryRest && !mem.orders.some((o) => o.orderNumber.startsWith('KJ-DEMO-'))) {
     const [rLng, rLat] = primaryRest.location.coordinates;
     const now = Date.now();
     const restSnap = {
@@ -206,276 +286,43 @@ export function ensureDemoPreviewUsers(roleKey: DemoAccountKey): StoredUser | nu
       phone: primaryRest.contactPhone || '9876540001',
       location: primaryRest.location,
     };
-    const addrSnap = (offset = 0.014, label = 'Home') => ({
-      label,
-      recipientName: 'Aarav Sharma',
-      phone: '9876543210',
-      fullAddress: '42 Shanti Enclave, Station Road, ' + APP_CONFIG.cityName,
-      landmark: 'Opposite Central Park',
-      deliveryInstructions: 'Ring bell once.',
-      location: { type: 'Point' as const, coordinates: [rLng + offset, rLat + offset * 0.8] as [number, number] },
-    });
-
-    const sampleOrders: StoredOrder[] = [
-      {
-        id: 'demo-ord-01',
-        orderNumber: 'KJ-DEMO-101',
-        userId: customer.id,
-        restaurantId: primaryRest.id,
-        restaurantSnapshot: restSnap,
-        fulfillmentType: 'DELIVERY',
-        status: 'PLACED',
-        statusHistory: [{ status: 'PLACED', note: 'New order placed (demo)', at: new Date(now - 3 * 60_000).toISOString() }],
-        items: [
-          {
-            foodItemId: 'demo-item-1',
-            name: 'Paneer Butter Masala Thali',
-            isVeg: true,
-            unitPrice: 280,
-            quantity: 1,
-            lineTotal: 280,
-            customizations: [{ groupName: 'Bread', label: '2 Butter Naan', priceDelta: 20 }],
-            specialInstructions: 'Less spicy please',
-          },
-        ],
-        addressSnapshot: addrSnap(0.012),
-        contactlessDelivery: false,
-        pricing: {
-          subtotal: 300,
-          packagingFee: 20,
-          deliveryFee: 35,
-          platformFee: 5,
-          taxAmount: 15,
-          discountAmount: 0,
-          grandTotal: 375,
+    const meta = buildSampleOrdersMeta(now, rLng, rLat);
+    const sampleOrders: StoredOrder[] = meta.map((m, idx) => ({
+      id: `demo-ord-0${idx + 1}`,
+      orderNumber: m.orderNumber,
+      userId: customer.id,
+      restaurantId: primaryRest.id,
+      restaurantSnapshot: restSnap,
+      fulfillmentType: 'DELIVERY',
+      status: m.status,
+      deliveryPartnerUserId: m.assignRider ? rider.id : undefined,
+      deliveryOtp: m.otp,
+      deliveryOtpHash: m.otp ? hashOtp(m.otp) : undefined,
+      statusHistory: [{ status: m.status, note: `Demo sample order (${m.status.toLowerCase()})`, at: m.updatedAt.toISOString() }],
+      items: [
+        {
+          foodItemId: `demo-item-${idx + 1}`,
+          name: m.item.name,
+          isVeg: m.item.isVeg,
+          unitPrice: m.item.unitPrice,
+          quantity: m.item.quantity,
+          lineTotal: m.item.lineTotal,
+          customizations: [],
+          specialInstructions: '',
         },
-        paymentMethod: 'UPI_DIRECT',
-        paymentStatus: 'PAID',
-        etaMinutes: 30,
-        createdAt: new Date(now - 3 * 60_000).toISOString(),
-        updatedAt: new Date(now - 3 * 60_000).toISOString(),
-      },
-      {
-        id: 'demo-ord-02',
-        orderNumber: 'KJ-DEMO-102',
-        userId: customer.id,
-        restaurantId: primaryRest.id,
-        restaurantSnapshot: restSnap,
-        fulfillmentType: 'DELIVERY',
-        status: 'PREPARING',
-        statusHistory: [
-          { status: 'PLACED', note: 'Order received', at: new Date(now - 14 * 60_000).toISOString() },
-          { status: 'ACCEPTED', note: 'Kitchen accepted', at: new Date(now - 12 * 60_000).toISOString() },
-          { status: 'PREPARING', note: 'Chef started preparing', at: new Date(now - 9 * 60_000).toISOString() },
-        ],
-        items: [
-          {
-            foodItemId: 'demo-item-2',
-            name: 'Dal Makhani & Jeera Rice',
-            isVeg: true,
-            unitPrice: 240,
-            quantity: 2,
-            lineTotal: 480,
-            customizations: [],
-            specialInstructions: '',
-          },
-        ],
-        addressSnapshot: addrSnap(0.018),
-        contactlessDelivery: true,
-        pricing: {
-          subtotal: 480,
-          packagingFee: 25,
-          deliveryFee: 40,
-          platformFee: 5,
-          taxAmount: 24,
-          discountAmount: 0,
-          grandTotal: 574,
-        },
-        paymentMethod: 'UPI_DIRECT',
-        paymentStatus: 'PAID',
-        etaMinutes: 25,
-        createdAt: new Date(now - 14 * 60_000).toISOString(),
-        updatedAt: new Date(now - 9 * 60_000).toISOString(),
-      },
-      {
-        id: 'demo-ord-03',
-        orderNumber: 'KJ-DEMO-103',
-        userId: customer.id,
-        restaurantId: primaryRest.id,
-        restaurantSnapshot: restSnap,
-        fulfillmentType: 'DELIVERY',
-        status: 'READY',
-        statusHistory: [
-          { status: 'PLACED', note: 'Order received', at: new Date(now - 22 * 60_000).toISOString() },
-          { status: 'READY', note: 'Food packed and ready for rider pickup', at: new Date(now - 2 * 60_000).toISOString() },
-        ],
-        items: [
-          {
-            foodItemId: 'demo-item-3',
-            name: 'Tandoori Platter',
-            isVeg: true,
-            unitPrice: 360,
-            quantity: 1,
-            lineTotal: 360,
-            customizations: [],
-            specialInstructions: 'Include extra mint chutney',
-          },
-        ],
-        addressSnapshot: addrSnap(0.016),
-        contactlessDelivery: false,
-        pricing: {
-          subtotal: 360,
-          packagingFee: 20,
-          deliveryFee: 45,
-          platformFee: 5,
-          taxAmount: 18,
-          discountAmount: 0,
-          grandTotal: 448,
-        },
-        paymentMethod: 'COD',
-        paymentStatus: 'PENDING',
-        etaMinutes: 20,
-        createdAt: new Date(now - 22 * 60_000).toISOString(),
-        updatedAt: new Date(now - 2 * 60_000).toISOString(),
-      },
-      {
-        id: 'demo-ord-04',
-        orderNumber: 'KJ-DEMO-104',
-        userId: customer.id,
-        restaurantId: primaryRest.id,
-        restaurantSnapshot: restSnap,
-        fulfillmentType: 'DELIVERY',
-        status: 'ON_THE_WAY',
-        deliveryPartnerUserId: rider.id,
-        deliveryOtp: '4821',
-        deliveryOtpHash: hashOtp('4821'),
-        statusHistory: [
-          { status: 'PLACED', note: 'Order received', at: new Date(now - 28 * 60_000).toISOString() },
-          { status: 'READY', note: 'Ready for pickup', at: new Date(now - 14 * 60_000).toISOString() },
-          { status: 'PARTNER_ASSIGNED', note: 'Rohan Singh accepted pickup', at: new Date(now - 12 * 60_000).toISOString() },
-          { status: 'PICKED_UP', note: 'Collected from kitchen', at: new Date(now - 7 * 60_000).toISOString() },
-          { status: 'ON_THE_WAY', note: 'Rider heading to customer', at: new Date(now - 5 * 60_000).toISOString() },
-        ],
-        items: [
-          {
-            foodItemId: 'demo-item-4',
-            name: 'Amritsari Kulcha Combo',
-            isVeg: true,
-            unitPrice: 220,
-            quantity: 2,
-            lineTotal: 440,
-            customizations: [],
-            specialInstructions: 'Hot & crisp',
-          },
-        ],
-        addressSnapshot: addrSnap(0.022),
-        contactlessDelivery: false,
-        pricing: {
-          subtotal: 440,
-          packagingFee: 20,
-          deliveryFee: 50,
-          platformFee: 5,
-          taxAmount: 22,
-          discountAmount: 40,
-          grandTotal: 497,
-        },
-        paymentMethod: 'UPI_DIRECT',
-        paymentStatus: 'PAID',
-        etaMinutes: 12,
-        deliveryLocation: { lat: rLat + 0.008, lng: rLng + 0.009, updatedAt: nowIso },
-        createdAt: new Date(now - 28 * 60_000).toISOString(),
-        updatedAt: new Date(now - 5 * 60_000).toISOString(),
-      },
-      {
-        id: 'demo-ord-05',
-        orderNumber: 'KJ-DEMO-105',
-        userId: customer.id,
-        restaurantId: primaryRest.id,
-        restaurantSnapshot: restSnap,
-        fulfillmentType: 'DELIVERY',
-        status: 'DELIVERED',
-        deliveryPartnerUserId: rider.id,
-        statusHistory: [
-          { status: 'PLACED', note: 'Order placed', at: new Date(now - 3 * 3600_000).toISOString() },
-          { status: 'DELIVERED', note: 'Delivered with OTP verified', at: new Date(now - 2.5 * 3600_000).toISOString() },
-        ],
-        items: [
-          {
-            foodItemId: 'demo-item-1',
-            name: 'Kadhai Paneer & 3 Roti',
-            isVeg: true,
-            unitPrice: 260,
-            quantity: 2,
-            lineTotal: 520,
-            customizations: [],
-            specialInstructions: '',
-          },
-        ],
-        addressSnapshot: addrSnap(0.015),
-        contactlessDelivery: false,
-        pricing: {
-          subtotal: 520,
-          packagingFee: 20,
-          deliveryFee: 45,
-          platformFee: 5,
-          taxAmount: 26,
-          discountAmount: 0,
-          grandTotal: 616,
-        },
-        paymentMethod: 'UPI_DIRECT',
-        paymentStatus: 'PAID',
-        etaMinutes: 28,
-        hasReview: true,
-        createdAt: new Date(now - 3 * 3600_000).toISOString(),
-        updatedAt: new Date(now - 2.5 * 3600_000).toISOString(),
-      },
-      {
-        id: 'demo-ord-06',
-        orderNumber: 'KJ-DEMO-106',
-        userId: customer.id,
-        restaurantId: primaryRest.id,
-        restaurantSnapshot: restSnap,
-        fulfillmentType: 'DELIVERY',
-        status: 'DELIVERED',
-        deliveryPartnerUserId: rider.id,
-        statusHistory: [
-          { status: 'PLACED', note: 'Order placed', at: new Date(now - 26 * 3600_000).toISOString() },
-          { status: 'DELIVERED', note: 'Delivered on time', at: new Date(now - 25.5 * 3600_000).toISOString() },
-        ],
-        items: [
-          {
-            foodItemId: 'demo-item-2',
-            name: 'Family North Indian Feast',
-            isVeg: true,
-            unitPrice: 680,
-            quantity: 1,
-            lineTotal: 680,
-            customizations: [],
-            specialInstructions: '',
-          },
-        ],
-        addressSnapshot: addrSnap(0.02),
-        contactlessDelivery: false,
-        pricing: {
-          subtotal: 680,
-          packagingFee: 30,
-          deliveryFee: 55,
-          platformFee: 5,
-          taxAmount: 34,
-          discountAmount: 50,
-          grandTotal: 754,
-        },
-        paymentMethod: 'UPI_DIRECT',
-        paymentStatus: 'PAID',
-        etaMinutes: 32,
-        hasReview: true,
-        createdAt: new Date(now - 26 * 3600_000).toISOString(),
-        updatedAt: new Date(now - 25.5 * 3600_000).toISOString(),
-      },
-    ];
+      ],
+      addressSnapshot: m.addrSnap,
+      contactlessDelivery: m.orderNumber === 'KJ-DEMO-102',
+      pricing: m.pricing,
+      paymentMethod: m.paymentMethod,
+      paymentStatus: m.paymentStatus,
+      etaMinutes: 25,
+      deliveryLocation: m.status === 'ON_THE_WAY' ? { lat: rLat + 0.008, lng: rLng + 0.009, updatedAt: nowIso } : undefined,
+      createdAt: m.createdAt.toISOString(),
+      updatedAt: m.updatedAt.toISOString(),
+    }));
     mem.orders.unshift(...sampleOrders);
 
-    // Seed checkpoints & reviews
     DeliveryPortalStore.updateCheckpoint('demo-ord-04', rider.id, {
       reachedRestaurantAt: new Date(now - 10 * 60_000).toISOString(),
       pickupVerifiedAt: new Date(now - 8 * 60_000).toISOString(),
@@ -484,16 +331,8 @@ export function ensureDemoPreviewUsers(roleKey: DemoAccountKey): StoredUser | nu
       outForDeliveryAt: new Date(now - 5 * 60_000).toISOString(),
       distanceKm: 2.8,
     });
-    DeliveryPortalStore.updateCheckpoint('demo-ord-05', rider.id, {
-      distanceKm: 2.2,
-      durationMins: 24,
-      deliveredAt: new Date(now - 2.5 * 3600_000).toISOString(),
-    });
-    DeliveryPortalStore.updateCheckpoint('demo-ord-06', rider.id, {
-      distanceKm: 3.1,
-      durationMins: 29,
-      deliveredAt: new Date(now - 25.5 * 3600_000).toISOString(),
-    });
+    DeliveryPortalStore.updateCheckpoint('demo-ord-05', rider.id, { distanceKm: 2.2, durationMins: 24 });
+    DeliveryPortalStore.updateCheckpoint('demo-ord-06', rider.id, { distanceKm: 3.1, durationMins: 29 });
 
     mem.reviews.unshift(
       {
@@ -523,39 +362,239 @@ export function ensureDemoPreviewUsers(roleKey: DemoAccountKey): StoredUser | nu
         createdAt: new Date(now - 25 * 3600_000).toISOString(),
       }
     );
-
-    mem.notifications.unshift(
-      {
-        id: 'demo-notif-r1',
-        userId: rider.id,
-        title: 'New Pickup Ready: KJ-DEMO-103',
-        body: `${primaryRest.name} has marked Tandoori Platter ready for pickup.`,
-        type: 'ORDER',
-        isRead: false,
-        createdAt: new Date(now - 2 * 60_000).toISOString(),
-      },
-      {
-        id: 'demo-notif-r2',
-        userId: rider.id,
-        title: 'Peak-Hour Bonus Active',
-        body: 'Earn extra bonus per verified order during lunch and dinner rush.',
-        type: 'SYSTEM',
-        isRead: false,
-        createdAt: new Date(now - 45 * 60_000).toISOString(),
-      },
-      {
-        id: 'demo-notif-c1',
-        userId: customer.id,
-        title: 'Order On The Way: KJ-DEMO-104',
-        body: 'Share Delivery OTP 4821 with Rohan Singh upon arrival.',
-        type: 'ORDER',
-        isRead: false,
-        createdAt: new Date(now - 5 * 60_000).toISOString(),
-      }
-    );
   }
 
   if (roleKey === 'CUSTOMER') return customer;
   if (roleKey === 'RESTAURANT_OWNER') return owner;
   return rider;
+}
+
+function normalizeMongoUser(doc: any): StoredUser {
+  return {
+    id: String(doc._id),
+    name: doc.name,
+    email: doc.email,
+    phone: doc.phone,
+    role: doc.role,
+    isVerified: Boolean(doc.isVerified),
+    isSuspended: Boolean(doc.isSuspended),
+    tokenVersion: Number(doc.tokenVersion || 0),
+    referralCode: doc.referralCode || 'KJDEMO00',
+    loyaltyPoints: Number(doc.loyaltyPoints || 0),
+    notificationSettings: doc.notificationSettings || {
+      orderUpdates: true,
+      promotions: true,
+      securityAlerts: true,
+      pushEnabled: false,
+    },
+    createdAt: doc.createdAt ? new Date(doc.createdAt).toISOString() : new Date().toISOString(),
+  };
+}
+
+async function upsertMongoDemoUser(spec: {
+  email: string;
+  phone: string;
+  name: string;
+  role: DemoAccountKey;
+  referralCode: string;
+  loyaltyPoints: number;
+}): Promise<any> {
+  let doc: any = await Models.User.findOne({ email: spec.email });
+  if (!doc) {
+    doc = await Models.User.create({
+      name: spec.name,
+      email: spec.email,
+      phone: spec.phone,
+      role: spec.role,
+      isVerified: true,
+      isSuspended: false,
+      referralCode: spec.referralCode,
+      loyaltyPoints: spec.loyaltyPoints,
+      policyVersion: '2026-01',
+      termsAcceptedAt: new Date(),
+      privacyAcceptedAt: new Date(),
+    });
+  } else if (doc.role !== spec.role || !doc.isVerified) {
+    doc.role = spec.role;
+    doc.isVerified = true;
+    await doc.save();
+  }
+  return doc;
+}
+
+async function ensureMongoDemoUsers(roleKey: DemoAccountKey): Promise<StoredUser> {
+  const [customerDoc, ownerDoc, riderDoc] = await Promise.all([
+    upsertMongoDemoUser({
+      email: 'customer.demo@khaoji.local',
+      phone: '9876543210',
+      name: 'Aarav Sharma (Demo)',
+      role: 'CUSTOMER',
+      referralCode: 'KJDEMO01',
+      loyaltyPoints: 240,
+    }),
+    upsertMongoDemoUser({
+      email: 'owner.demo@khaoji.local',
+      phone: '9876543211',
+      name: 'Priya Verma (Demo)',
+      role: 'RESTAURANT_OWNER',
+      referralCode: 'KJOWNR01',
+      loyaltyPoints: 0,
+    }),
+    upsertMongoDemoUser({
+      email: 'rider.demo@khaoji.local',
+      phone: '9876543212',
+      name: 'Rohan Singh (Demo)',
+      role: 'DELIVERY_PARTNER',
+      referralCode: 'KJRD0001',
+      loyaltyPoints: 0,
+    }),
+  ]);
+
+  // Ensure delivery partner record exists & is online/verified
+  const riderPartnerDoc: any = await Models.DeliveryPartner.findOneAndUpdate(
+    { userId: riderDoc._id },
+    {
+      $setOnInsert: {
+        userId: riderDoc._id,
+        vehicleType: 'BIKE',
+        vehicleNumber: 'RJ13SB4421',
+        area: 'Main Market & Central Area',
+        verificationStatus: 'VERIFIED',
+        isOnline: true,
+        city: APP_CONFIG.cityName,
+        pincode: '335701',
+        drivingLicenseNumber: 'RJ1320190045678',
+        panNumber: 'ABCDE1234F',
+        bankAccountMasked: 'XXXX9044',
+        ifscCode: 'SBIN0001234',
+        emergencyContact: '9876543299',
+      },
+    },
+    { upsert: true, new: true }
+  );
+  seedRiderPortalProfile(String(riderDoc._id), riderDoc.name);
+
+  // Ensure at least one restaurant is linked to demo owner
+  let primaryRest: any = await Models.Restaurant.findOne({ ownerUserId: ownerDoc._id });
+  if (!primaryRest) {
+    primaryRest = await Models.Restaurant.findOne({ slug: 'demo-tandoor-handi-kitchen' });
+  }
+  if (!primaryRest) {
+    primaryRest = await Models.Restaurant.findOne({ isApproved: true });
+  }
+  if (!primaryRest && DEMO_RESTAURANTS[0]) {
+    const seed = DEMO_RESTAURANTS[0];
+    primaryRest = await Models.Restaurant.create({
+      slug: 'demo-tandoor-handi-kitchen',
+      name: seed.name,
+      description: seed.description,
+      coverImage: seed.coverImage,
+      cuisines: seed.cuisines,
+      category: seed.category,
+      isPureVeg: seed.isPureVeg,
+      hasVeg: seed.hasVeg,
+      hasNonVeg: seed.hasNonVeg,
+      averageCostForTwo: seed.averageCostForTwo,
+      address: seed.address,
+      location: seed.location,
+      isOpen: true,
+      isApproved: true,
+      approvalStatus: 'APPROVED',
+      isDemo: true,
+      ownerUserId: ownerDoc._id,
+    });
+  } else if (primaryRest && String(primaryRest.ownerUserId || '') !== String(ownerDoc._id)) {
+    primaryRest.ownerUserId = ownerDoc._id;
+    primaryRest.isApproved = true;
+    await primaryRest.save();
+  }
+
+  // Ensure demo customer has a saved address
+  const existingAddr = await Models.UserAddress.findOne({ userId: customerDoc._id });
+  if (!existingAddr && primaryRest?.location?.coordinates) {
+    const [lng, lat] = primaryRest.location.coordinates;
+    await Models.UserAddress.create({
+      userId: customerDoc._id,
+      label: 'Home',
+      recipientName: 'Aarav Sharma',
+      phone: '9876543210',
+      houseNumber: '42',
+      apartment: 'Shanti Enclave',
+      floor: '2nd Floor',
+      street: 'Station Road',
+      landmark: 'Opposite Central Park',
+      city: APP_CONFIG.cityName,
+      state: APP_CONFIG.stateName,
+      pincode: '335701',
+      deliveryInstructions: 'Call at gate.',
+      location: { type: 'Point', coordinates: [lng + 0.015, lat + 0.012] },
+      isDefault: true,
+    });
+  }
+
+  // Seed sample orders into MongoDB once (if none of KJ-DEMO-* exist)
+  if (primaryRest) {
+    const existingDemoOrd = await Models.Order.findOne({ orderNumber: 'KJ-DEMO-101' }).lean();
+    if (!existingDemoOrd) {
+      const [rLng, rLat] = primaryRest.location?.coordinates || [APP_CONFIG.defaultCenter.lng, APP_CONFIG.defaultCenter.lat];
+      const meta = buildSampleOrdersMeta(Date.now(), rLng, rLat);
+      for (const m of meta) {
+        try {
+          await Models.Order.create({
+            orderNumber: m.orderNumber,
+            userId: customerDoc._id,
+            restaurantId: primaryRest._id,
+            restaurantSnapshot: {
+              name: primaryRest.name,
+              slug: primaryRest.slug,
+              address: `${primaryRest.address?.line1 || 'Main Market'}, ${primaryRest.address?.city || APP_CONFIG.cityName}`,
+              phone: primaryRest.contactPhone || '9876540001',
+              location: primaryRest.location,
+            },
+            deliveryPartnerId: m.assignRider ? riderPartnerDoc._id : undefined,
+            fulfillmentType: 'DELIVERY',
+            status: m.status,
+            statusHistory: [{ status: m.status, note: `Demo sample order (${m.status.toLowerCase()})`, at: m.updatedAt }],
+            items: [
+              {
+                name: m.item.name,
+                isVeg: m.item.isVeg,
+                unitPrice: m.item.unitPrice,
+                quantity: m.item.quantity,
+                lineTotal: m.item.lineTotal,
+                customizations: [],
+                specialInstructions: '',
+              },
+            ],
+            addressSnapshot: m.addrSnap,
+            contactlessDelivery: m.orderNumber === 'KJ-DEMO-102',
+            pricing: m.pricing,
+            paymentMethod: m.paymentMethod,
+            paymentStatus: m.paymentStatus,
+            deliveryOtpHash: m.otp ? hashOtp(m.otp) : undefined,
+            createdAt: m.createdAt,
+            updatedAt: m.updatedAt,
+          });
+        } catch {
+          // ignore duplicate race
+        }
+      }
+    }
+  }
+
+  if (roleKey === 'CUSTOMER') return normalizeMongoUser(customerDoc);
+  if (roleKey === 'RESTAURANT_OWNER') return normalizeMongoUser(ownerDoc);
+  return normalizeMongoUser(riderDoc);
+}
+
+/**
+ * Ensures the 3 non-admin demo accounts (Customer, Restaurant Owner, Delivery Partner)
+ * work in BOTH local preview (in-memory) and deployed (MongoDB Atlas) environments.
+ */
+export async function ensureDemoPreviewUsersAsync(roleKey: DemoAccountKey): Promise<StoredUser | null> {
+  if (!areDemoAccountsEnabled()) return null;
+  if (getMongoStatus().connected) {
+    return ensureMongoDemoUsers(roleKey);
+  }
+  return ensureInMemoryDemoUsers(roleKey);
 }

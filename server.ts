@@ -32,7 +32,11 @@ import { AdminStore } from './server/db/adminStore.ts';
 import { ADMIN_PERMISSIONS, ADMIN_SUB_ROLES, OpsStore, hasAdminPermission } from './server/db/opsStore.ts';
 import { RestaurantPortalStore, isWithinOperatingHours } from './server/db/restaurantPortalStore.ts';
 import { DeliveryPortalStore, haversineKm } from './server/db/deliveryPortalStore.ts';
-import { DEMO_ACCOUNT_CATALOG, ensureDemoPreviewUsers } from './server/db/demoPreviewUsers.ts';
+import {
+  DEMO_ACCOUNT_CATALOG,
+  areDemoAccountsEnabled,
+  ensureDemoPreviewUsersAsync,
+} from './server/db/demoPreviewUsers.ts';
 import {
   createRateLimiter,
   isValidImageDataUri,
@@ -112,6 +116,10 @@ interface UpiPaymentSession {
   status: 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED';
   gatewayMode: 'razorpay' | 'direct_upi' | 'admin_free';
   razorpayQrId?: string;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  payerUpiId?: string;
+  collectRequestedAt?: string;
   qrImageUrl?: string;
   upiUri: string;
   gatewayPaymentId?: string;
@@ -207,6 +215,83 @@ async function checkRazorpayQrPayment(
   return { paid: true, paymentId: String(refId) };
 }
 
+async function checkRazorpayPaymentById(
+  paymentId: string,
+  expectedAmountRupees: number
+): Promise<{ paid: boolean; failed?: boolean; paymentId?: string }> {
+  const res = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`, {
+    headers: { Authorization: razorpayAuthHeader() },
+  });
+  if (!res.ok) return { paid: false };
+  const p: any = await res.json().catch(() => ({}));
+  const expectedPaise = Math.round(expectedAmountRupees * 100);
+  if (
+    (p.status === 'captured' || p.status === 'authorized') &&
+    Number(p.amount) >= expectedPaise
+  ) {
+    const refId =
+      p.acquirer_data?.rrn ||
+      p.acquirer_data?.upi_transaction_id ||
+      p.id;
+    return { paid: true, paymentId: String(refId) };
+  }
+  if (p.status === 'failed') return { paid: false, failed: true };
+  return { paid: false };
+}
+
+async function createRazorpayUpiCollect(params: {
+  paymentRef: string;
+  amountRupees: number;
+  upiId: string;
+  email: string;
+  contact: string;
+}): Promise<{ orderId: string; paymentId: string }> {
+  const amountPaise = Math.round(params.amountRupees * 100);
+  const orderRes = await fetch('https://api.razorpay.com/v1/orders', {
+    method: 'POST',
+    headers: {
+      Authorization: razorpayAuthHeader(),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      amount: amountPaise,
+      currency: 'INR',
+      receipt: params.paymentRef.slice(0, 40),
+      notes: { paymentRef: params.paymentRef, payerUpiId: params.upiId },
+    }),
+  });
+  const orderData: any = await orderRes.json().catch(() => ({}));
+  if (!orderRes.ok || !orderData?.id) {
+    throw new Error(orderData?.error?.description || 'Unable to create Razorpay order for UPI collect.');
+  }
+
+  const payRes = await fetch('https://api.razorpay.com/v1/payments/create/upi', {
+    method: 'POST',
+    headers: {
+      Authorization: razorpayAuthHeader(),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      amount: amountPaise,
+      currency: 'INR',
+      email: params.email,
+      contact: params.contact,
+      order_id: String(orderData.id),
+      method: 'upi',
+      upi: { flow: 'collect', vpa: params.upiId },
+      notes: { paymentRef: params.paymentRef, payerUpiId: params.upiId },
+    }),
+  });
+  const payData: any = await payRes.json().catch(() => ({}));
+  const razorpayPaymentId = payData?.razorpay_payment_id || payData?.id;
+  if (!payRes.ok || !razorpayPaymentId) {
+    throw new Error(
+      payData?.error?.description || 'Direct UPI collect request is not enabled on this Razorpay account.'
+    );
+  }
+  return { orderId: String(orderData.id), paymentId: String(razorpayPaymentId) };
+}
+
 // Raw-body Razorpay webhook for instant HMAC-SHA256 verified auto-confirmation
 app.post(
   '/api/payments/webhook/razorpay',
@@ -256,7 +341,11 @@ app.post(
       for (const sess of upiSessions.values()) {
         const matchesRef = paymentRefFromNotes && sess.paymentRef === String(paymentRefFromNotes);
         const matchesQr = qrId && sess.razorpayQrId === String(qrId);
-        if ((matchesRef || matchesQr) && sess.status === 'PENDING') {
+        const matchesOrder =
+          paymentEntity?.order_id && sess.razorpayOrderId === String(paymentEntity.order_id);
+        const matchesPayment =
+          paymentEntity?.id && sess.razorpayPaymentId === String(paymentEntity.id);
+        if ((matchesRef || matchesQr || matchesOrder || matchesPayment) && sess.status === 'PENDING') {
           if (paidPaise === 0 || paidPaise >= Math.round(sess.amount * 100)) {
             sess.status = 'PAID';
             sess.gatewayPaymentId = paymentId;
@@ -531,8 +620,48 @@ const registerSchema = z.object({
   termsAccepted: z.literal(true, { message: 'Please accept the Terms & Conditions and Privacy Policy to continue.' }),
   policyVersion: z.string().trim().max(32).optional(),
   referralCode: z.string().trim().max(20).optional().or(z.literal('')),
-  role: z.enum(['CUSTOMER', 'RESTAURANT_OWNER', 'DELIVERY_PARTNER']).optional(),
+  partnerApplication: z
+    .object({
+      type: z.enum(['RESTAURANT', 'DELIVERY']),
+      businessName: z.string().trim().max(120).optional(),
+      area: z.string().trim().min(2).max(120),
+    })
+    .optional(),
 });
+
+async function attachPartnerInfo(user: any) {
+  const { passwordHash: _ph, ...safeUser } = user;
+  let effectiveRole = user.role;
+  let partnerInfo: {
+    type: 'RESTAURANT' | 'DELIVERY';
+    status: 'PENDING' | 'APPROVED' | 'REJECTED';
+    businessName?: string;
+  } | null = null;
+
+  if (user.email) {
+    const inquiry = await Store.findLatestInquiryByEmail(user.email);
+    if (inquiry) {
+      partnerInfo = {
+        type: inquiry.type,
+        status: inquiry.status,
+        ...(inquiry.businessName ? { businessName: inquiry.businessName } : {}),
+      };
+      // Auto-heal role if a partner inquiry was approved while user.role remained CUSTOMER
+      if (inquiry.status === 'APPROVED' && effectiveRole === 'CUSTOMER') {
+        const expectedRole = inquiry.type === 'DELIVERY' ? 'DELIVERY_PARTNER' : 'RESTAURANT_OWNER';
+        const promoted = await AdminStore.promoteUserByEmail(user.email, expectedRole);
+        if (promoted) {
+          effectiveRole = expectedRole;
+          if (expectedRole === 'DELIVERY_PARTNER') {
+            await AdminStore.ensureDeliveryPartnerProfile(user.id, { area: inquiry.area }).catch(() => {});
+          }
+        }
+      }
+    }
+  }
+
+  return { ...safeUser, role: effectiveRole, partnerInfo };
+}
 
 app.post('/api/auth/register', async (req, res) => {
   const parsed = registerSchema.safeParse(req.body);
@@ -540,12 +669,23 @@ app.post('/api/auth/register', async (req, res) => {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid registration data' });
     return;
   }
-  const { name, email, phone, password, referralCode, role } = parsed.data;
-  if (isEnvAdminConfigured() && email.trim().toLowerCase() === APP_CONFIG.admin.email) {
+  const { name, email, phone, password, referralCode, partnerApplication } = parsed.data;
+  const normalizedEmail = email.trim().toLowerCase();
+  if (isEnvAdminConfigured() && normalizedEmail === APP_CONFIG.admin.email) {
     res.status(409).json({ error: 'This email is reserved for the platform administrator.' });
     return;
   }
-  const existing = await Store.findUserByEmail(email);
+  if (partnerApplication) {
+    if (!phone) {
+      res.status(400).json({ error: 'A valid 10-digit Indian mobile number is required for partner accounts.' });
+      return;
+    }
+    if (partnerApplication.type === 'RESTAURANT' && (!partnerApplication.businessName || partnerApplication.businessName.trim().length < 2)) {
+      res.status(400).json({ error: 'Please enter your restaurant or kitchen name.' });
+      return;
+    }
+  }
+  const existing = await Store.findUserByEmail(normalizedEmail);
   if (existing) {
     res.status(409).json({ error: 'An account with this email already exists.' });
     return;
@@ -557,27 +697,33 @@ app.post('/api/auth/register', async (req, res) => {
       return;
     }
   }
-  const normalizedEmail = email.trim().toLowerCase();
+
+  const now = Date.now();
+  // Prune expired pending registrations so stale entries don't linger in memory
+  for (const [key, entry] of Object.entries(Store.pendingRegistrationStore)) {
+    if (entry.expiresAt + 5 * 60_000 < now) delete Store.pendingRegistrationStore[key];
+  }
+  const prevPending = Store.pendingRegistrationStore[normalizedEmail];
+  if (prevPending && prevPending.lastSentAt > 0 && now - prevPending.lastSentAt < 60_000) {
+    const waitSec = Math.ceil((60_000 - (now - prevPending.lastSentAt)) / 1000);
+    res.status(429).json({ error: `Please wait ${waitSec}s before requesting another verification code.` });
+    return;
+  }
+
+  // Stage pending signup WITHOUT creating a database user until the 6-digit email OTP is verified
   const acceptedAt = new Date().toISOString();
-  const user = await Store.createUser({
+  const code = String(crypto.randomInt(100000, 999999));
+  Store.pendingRegistrationStore[normalizedEmail] = {
     name,
     email: normalizedEmail,
     phone: phone || undefined,
     passwordHash: hashPassword(password),
-    role: role || 'CUSTOMER',
-    isVerified: false,
+    role: 'CUSTOMER',
+    ...(partnerApplication ? { partnerApplication } : {}),
     termsAcceptedAt: acceptedAt,
     privacyAcceptedAt: acceptedAt,
     policyVersion: parsed.data.policyVersion || '2026-01',
-  });
-  if (referralCode) {
-    await AdminStore.recordReferralSignup(user.id, referralCode).catch(() => {});
-  }
-
-  // Require email verification BEFORE issuing a session token
-  const code = String(crypto.randomInt(100000, 999999));
-  const now = Date.now();
-  Store.emailVerificationStore[normalizedEmail] = {
+    referralCode: referralCode || undefined,
     codeHash: hashOtp(code),
     expiresAt: now + 10 * 60_000,
     attempts: 0,
@@ -587,36 +733,37 @@ app.post('/api/auth/register', async (req, res) => {
   if (isSmtpConfigured()) {
     const mailRes = await sendVerificationOtpEmail(normalizedEmail, name, code);
     if (!mailRes.sent) {
+      Store.pendingRegistrationStore[normalizedEmail].lastSentAt = 0;
       console.error('[SMTP] Verification email failed:', mailRes.error);
-      res.status(201).json({
+      res.status(200).json({
         requiresVerification: true,
         email: normalizedEmail,
         sent: false,
-        message: `Account created, but email could not be sent yet (${mailRes.error || 'SMTP error'}). Fix SMTP settings and click Resend code.`,
+        message: `Verification email could not be sent yet (${mailRes.error || 'SMTP error'}). Your account has not been created — fix SMTP settings and click Resend code.`,
       });
       return;
     }
-    res.status(201).json({
+    res.status(200).json({
       requiresVerification: true,
       email: normalizedEmail,
       sent: true,
-      message: `We sent a 6-digit verification code to ${normalizedEmail}.`,
+      message: `We sent a 6-digit verification code to ${normalizedEmail}. Your account will be created once verified.`,
     });
     return;
   }
 
   console.log(`[Email Verify Preview] ${normalizedEmail} code: ${code}`);
-  res.status(201).json({
+  res.status(200).json({
     requiresVerification: true,
     email: normalizedEmail,
     sent: false,
     message:
-      'SMTP email is not configured yet. Add SMTP_HOST, SMTP_USER, and SMTP_PASS in Settings → Secrets to send real verification emails.',
+      'SMTP email is not configured yet. Add SMTP_HOST, SMTP_USER, and SMTP_PASS in Settings → Secrets to send real verification emails. Your account will be created once verified.',
     devPreviewCode: APP_CONFIG.nodeEnv !== 'production' ? code : undefined,
   });
 });
 
-// Verify 6-digit email verification code & issue session token
+// Verify 6-digit email verification code -> CREATE user (for new signups) & issue session token
 app.post('/api/auth/email/verify', async (req, res) => {
   const parsed = z
     .object({
@@ -630,6 +777,115 @@ app.post('/api/auth/email/verify', async (req, res) => {
   }
 
   const normalizedEmail = parsed.data.email.trim().toLowerCase();
+  const pending = Store.pendingRegistrationStore[normalizedEmail];
+
+  // Primary flow: new signup staged in pendingRegistrationStore (user does NOT exist in DB yet)
+  if (pending) {
+    if (pending.expiresAt < Date.now()) {
+      res.status(400).json({
+        error: 'Verification code expired. Please request a new code.',
+      });
+      return;
+    }
+    if (pending.attempts >= 5) {
+      delete Store.pendingRegistrationStore[normalizedEmail];
+      res.status(429).json({
+        error: 'Too many invalid attempts. Please register again to get a new code.',
+      });
+      return;
+    }
+    const expected = Buffer.from(pending.codeHash, 'hex');
+    const actual = Buffer.from(hashOtp(parsed.data.code), 'hex');
+    if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) {
+      pending.attempts += 1;
+      res.status(400).json({ error: 'Incorrect verification code. Please try again.' });
+      return;
+    }
+
+    // Single-use: remove pending signup immediately after OTP matches
+    delete Store.pendingRegistrationStore[normalizedEmail];
+
+    const existingEmail = await Store.findUserByEmail(normalizedEmail);
+    if (existingEmail) {
+      res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
+      return;
+    }
+    if (pending.phone) {
+      const existingPhone = await Store.findUserByPhone(pending.phone);
+      if (existingPhone) {
+        res.status(409).json({ error: 'This mobile number is already registered.' });
+        return;
+      }
+    }
+
+    let createdUser;
+    try {
+      createdUser = await Store.createUser({
+        name: pending.name,
+        email: normalizedEmail,
+        phone: pending.phone,
+        passwordHash: pending.passwordHash,
+        role: 'CUSTOMER',
+        isVerified: true,
+        termsAcceptedAt: pending.termsAcceptedAt,
+        privacyAcceptedAt: pending.privacyAcceptedAt,
+        policyVersion: pending.policyVersion,
+      });
+    } catch (err: any) {
+      if (err?.code === 11000) {
+        res.status(409).json({ error: 'An account with this email or mobile number already exists.' });
+        return;
+      }
+      throw err;
+    }
+
+    if (pending.referralCode) {
+      await AdminStore.recordReferralSignup(createdUser.id, pending.referralCode).catch(() => {});
+    }
+
+    // Atomically create the partner inquiry right after email verification so it can never be lost
+    if (pending.partnerApplication && pending.phone) {
+      const appInfo = pending.partnerApplication;
+      const inq = await Store.addPartnerInquiry({
+        type: appInfo.type,
+        name: createdUser.name,
+        businessName: appInfo.type === 'RESTAURANT' ? appInfo.businessName : undefined,
+        phone: pending.phone,
+        email: normalizedEmail,
+        area: appInfo.area,
+      }).catch(() => null);
+      if (inq) {
+        await notifyUsersByRole(
+          ['SUPER_ADMIN'],
+          `New ${appInfo.type === 'RESTAURANT' ? 'Restaurant' : 'Delivery'} Partner Request`,
+          `${appInfo.businessName ? `${appInfo.businessName} · ` : ''}${createdUser.name} (${appInfo.area})`,
+          'SYSTEM',
+          { inquiryId: inq.id, type: appInfo.type }
+        ).catch(() => {});
+      }
+    }
+
+    if (isSmtpConfigured() && createdUser.email) {
+      sendWelcomeEmail(createdUser.email, createdUser.name).catch(() => {});
+    }
+    const safeUser = await attachPartnerInfo(createdUser);
+    const token = signToken({
+      userId: safeUser.id,
+      role: safeUser.role,
+      name: safeUser.name,
+      email: safeUser.email,
+      phone: safeUser.phone,
+      tokenVersion: Number(safeUser.tokenVersion || 0),
+    });
+    res.status(201).json({
+      token,
+      user: safeUser,
+      partnerApplicationCreated: Boolean(pending.partnerApplication),
+    });
+    return;
+  }
+
+  // Backward-compatible flow for any pre-existing legacy unverified users in the database
   const record = Store.emailVerificationStore[normalizedEmail];
   if (!record || record.expiresAt < Date.now()) {
     res.status(400).json({
@@ -671,19 +927,19 @@ app.post('/api/auth/email/verify', async (req, res) => {
   if (isSmtpConfigured() && verifiedUser.email) {
     sendWelcomeEmail(verifiedUser.email, verifiedUser.name).catch(() => {});
   }
+  const safeUser = await attachPartnerInfo(verifiedUser);
   const token = signToken({
-    userId: verifiedUser.id,
-    role: verifiedUser.role,
-    name: verifiedUser.name,
-    email: verifiedUser.email,
-    phone: verifiedUser.phone,
-    tokenVersion: Number(verifiedUser.tokenVersion || 0),
+    userId: safeUser.id,
+    role: safeUser.role,
+    name: safeUser.name,
+    email: safeUser.email,
+    phone: safeUser.phone,
+    tokenVersion: Number(safeUser.tokenVersion || 0),
   });
-  const { passwordHash: _ph, ...safeUser } = verifiedUser;
   res.json({ token, user: safeUser });
 });
 
-// Resend 6-digit email verification code (60s cooldown, neutral response when account missing)
+// Resend 6-digit email verification code (60s cooldown, neutral response when no pending signup or unverified account)
 app.post('/api/auth/email/resend', async (req, res) => {
   const parsed = z.object({ email: z.string().trim().email() }).safeParse(req.body);
   if (!parsed.success) {
@@ -693,10 +949,43 @@ app.post('/api/auth/email/resend', async (req, res) => {
 
   const normalizedEmail = parsed.data.email.trim().toLowerCase();
   const now = Date.now();
-  const prev = Store.emailVerificationStore[normalizedEmail];
-  if (prev && now - prev.lastSentAt < 60_000) {
-    const waitSec = Math.ceil((60_000 - (now - prev.lastSentAt)) / 1000);
+  const pending = Store.pendingRegistrationStore[normalizedEmail];
+  const prevLegacy = Store.emailVerificationStore[normalizedEmail];
+  const lastSentAt = pending?.lastSentAt || prevLegacy?.lastSentAt || 0;
+  if (lastSentAt > 0 && now - lastSentAt < 60_000) {
+    const waitSec = Math.ceil((60_000 - (now - lastSentAt)) / 1000);
     res.status(429).json({ error: `Please wait ${waitSec}s before requesting another code.` });
+    return;
+  }
+
+  if (pending) {
+    const code = String(crypto.randomInt(100000, 999999));
+    pending.codeHash = hashOtp(code);
+    pending.expiresAt = now + 10 * 60_000;
+    pending.attempts = 0;
+    pending.lastSentAt = now;
+
+    if (isSmtpConfigured()) {
+      const mailRes = await sendVerificationOtpEmail(normalizedEmail, pending.name, code);
+      if (!mailRes.sent) {
+        pending.lastSentAt = 0;
+        console.error('[SMTP] Verification email resend failed:', mailRes.error);
+        res.status(502).json({
+          error: `Could not send verification email: ${mailRes.error || 'SMTP error'}.`,
+        });
+        return;
+      }
+      res.json({ sent: true, message: `New verification code sent to ${normalizedEmail}.` });
+      return;
+    }
+
+    console.log(`[Email Verify Preview] ${normalizedEmail} code: ${code}`);
+    res.json({
+      sent: false,
+      message:
+        'SMTP email is not configured yet. Add SMTP_HOST, SMTP_USER, and SMTP_PASS in Settings → Secrets to send real verification emails.',
+      devPreviewCode: APP_CONFIG.nodeEnv !== 'production' ? code : undefined,
+    });
     return;
   }
 
@@ -704,7 +993,7 @@ app.post('/api/auth/email/resend', async (req, res) => {
   if (!user || user.isVerified) {
     res.json({
       sent: true,
-      message: 'If this email has an unverified account, a verification code has been sent.',
+      message: 'If this email has a pending signup, a verification code has been sent.',
     });
     return;
   }
@@ -720,6 +1009,7 @@ app.post('/api/auth/email/resend', async (req, res) => {
   if (isSmtpConfigured()) {
     const mailRes = await sendVerificationOtpEmail(normalizedEmail, user.name, code);
     if (!mailRes.sent) {
+      Store.emailVerificationStore[normalizedEmail].lastSentAt = 0;
       console.error('[SMTP] Verification email resend failed:', mailRes.error);
       res.status(502).json({
         error: `Could not send verification email: ${mailRes.error || 'SMTP error'}.`,
@@ -811,30 +1101,31 @@ app.post('/api/auth/login', async (req, res) => {
     return;
   }
   await Store.clearFailedLogins(user.id);
+  const safeUser = await attachPartnerInfo(user);
   const token = signToken({
-    userId: user.id,
-    role: user.role,
-    name: user.name,
-    email: user.email,
-    phone: user.phone,
-    tokenVersion: Number(user.tokenVersion || 0),
+    userId: safeUser.id,
+    role: safeUser.role,
+    name: safeUser.name,
+    email: safeUser.email,
+    phone: safeUser.phone,
+    tokenVersion: Number(safeUser.tokenVersion || 0),
   });
-  const { passwordHash: _ph, ...safeUser } = user;
   res.json({ token, user: safeUser });
 });
 
-// Preview-mode-only dummy accounts for dashboard inspection (strictly disabled when MongoDB is connected)
+// Demo sandbox accounts for dashboard inspection (Customer, Restaurant Owner, Delivery Partner only).
+// Works in both local preview and deployed builds; set DISABLE_DEMO_ACCOUNTS=true to disable.
 app.get('/api/auth/demo-availability', (_req, res) => {
-  const available = !getMongoStatus().connected;
+  const available = areDemoAccountsEnabled();
   res.json({
     available,
     accounts: available ? DEMO_ACCOUNT_CATALOG : [],
   });
 });
 
-app.post('/api/auth/demo-session', (req, res) => {
-  if (getMongoStatus().connected) {
-    res.status(404).json({ error: 'Demo preview accounts are disabled when a database is connected.' });
+app.post('/api/auth/demo-session', async (req, res) => {
+  if (!areDemoAccountsEnabled()) {
+    res.status(404).json({ error: 'Demo accounts are disabled on this deployment.' });
     return;
   }
   const parsed = z
@@ -844,26 +1135,32 @@ app.post('/api/auth/demo-session', (req, res) => {
     res.status(400).json({ error: 'Choose CUSTOMER, RESTAURANT_OWNER, or DELIVERY_PARTNER.' });
     return;
   }
-  const user = ensureDemoPreviewUsers(parsed.data.role);
-  if (!user) {
-    res.status(404).json({ error: 'Demo preview accounts are unavailable.' });
-    return;
+  try {
+    const user = await ensureDemoPreviewUsersAsync(parsed.data.role);
+    if (!user) {
+      res.status(404).json({ error: 'Demo accounts are unavailable.' });
+      return;
+    }
+    const token = signToken({
+      userId: user.id,
+      role: user.role,
+      name: user.name,
+      email: user.email,
+      phone: user.phone,
+      tokenVersion: Number(user.tokenVersion || 0),
+    });
+    const descriptor = DEMO_ACCOUNT_CATALOG.find((a) => a.key === parsed.data.role);
+    const { passwordHash: _ph, ...safeUser } = user;
+    res.json({
+      token,
+      user: safeUser,
+      redirectTo: descriptor?.redirectTo || '/',
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to start demo session.',
+    });
   }
-  const token = signToken({
-    userId: user.id,
-    role: user.role,
-    name: user.name,
-    email: user.email,
-    phone: user.phone,
-    tokenVersion: Number(user.tokenVersion || 0),
-  });
-  const descriptor = DEMO_ACCOUNT_CATALOG.find((a) => a.key === parsed.data.role);
-  const { passwordHash: _ph, ...safeUser } = user;
-  res.json({
-    token,
-    user: safeUser,
-    redirectTo: descriptor?.redirectTo || '/',
-  });
 });
 
 // Phone OTP with rate limiting (60s cooldown)
@@ -892,6 +1189,7 @@ app.post('/api/auth/otp/request', async (req, res) => {
   if (isFast2SmsConfigured()) {
     const smsRes = await sendFast2SmsOtp(phone, code);
     if (!smsRes.sent) {
+      delete Store.otpStore[phone];
       console.error('[Fast2SMS] OTP send failed:', smsRes.error);
       res.status(502).json({
         error: `Fast2SMS could not deliver OTP: ${smsRes.error || 'gateway rejected request'}.`,
@@ -1001,12 +1299,19 @@ app.post('/api/auth/otp/verify', async (req, res) => {
 
   let user = await Store.findUserByPhone(phone);
   if (!user) {
-    user = await Store.createUser({
-      name: name || `Guest ${phone.slice(-4)}`,
-      phone,
-      role: 'CUSTOMER',
-      isVerified: true,
-    });
+    try {
+      user = await Store.createUser({
+        name: name || `Guest ${phone.slice(-4)}`,
+        phone,
+        role: 'CUSTOMER',
+        isVerified: true,
+      });
+    } catch (err: any) {
+      if (err?.code === 11000) {
+        user = await Store.findUserByPhone(phone);
+      }
+      if (!user) throw err;
+    }
   }
   if (user.isSuspended) {
     res.status(403).json({
@@ -1020,6 +1325,7 @@ app.post('/api/auth/otp/verify', async (req, res) => {
     name: user.name,
     email: user.email,
     phone: user.phone,
+    tokenVersion: Number(user.tokenVersion || 0),
   });
   const { passwordHash: _ph, ...safeUser } = user;
   res.json({ token, user: safeUser });
@@ -1031,8 +1337,22 @@ app.get('/api/auth/me', requireAuth, async (req: AuthedRequest, res) => {
     res.status(404).json({ error: 'User not found.' });
     return;
   }
-  const { passwordHash: _ph, ...safeUser } = user;
-  res.json({ user: safeUser });
+  const safeUser = await attachPartnerInfo(user);
+  const refreshedToken =
+    safeUser.role !== req.user!.role
+      ? signToken({
+          userId: safeUser.id,
+          role: safeUser.role,
+          name: safeUser.name,
+          email: safeUser.email,
+          phone: safeUser.phone,
+          tokenVersion: Number(safeUser.tokenVersion || 0),
+        })
+      : null;
+  res.json({
+    user: safeUser,
+    ...(refreshedToken ? { token: refreshedToken } : {}),
+  });
 });
 
 app.patch('/api/auth/profile', requireAuth, async (req: AuthedRequest, res) => {
@@ -1716,16 +2036,30 @@ app.get('/api/payments/status/:paymentRef', requireAuth, async (req: AuthedReque
     sess.status = 'EXPIRED';
   }
 
-  if (sess.status === 'PENDING' && sess.gatewayMode === 'razorpay' && sess.razorpayQrId) {
-    try {
-      const check = await checkRazorpayQrPayment(sess.razorpayQrId, sess.amount);
-      if (check.paid) {
-        sess.status = 'PAID';
-        sess.gatewayPaymentId = check.paymentId;
-        sess.verifiedAt = new Date().toISOString();
+  if (sess.status === 'PENDING' && sess.gatewayMode === 'razorpay') {
+    if (sess.razorpayQrId) {
+      try {
+        const check = await checkRazorpayQrPayment(sess.razorpayQrId, sess.amount);
+        if (check.paid) {
+          sess.status = 'PAID';
+          sess.gatewayPaymentId = check.paymentId;
+          sess.verifiedAt = new Date().toISOString();
+        }
+      } catch {
+        // Transient gateway poll error; client retries on next interval
       }
-    } catch {
-      // Transient gateway poll error; client retries on next interval
+    }
+    if (sess.status === 'PENDING' && sess.razorpayPaymentId) {
+      try {
+        const check = await checkRazorpayPaymentById(sess.razorpayPaymentId, sess.amount);
+        if (check.paid) {
+          sess.status = 'PAID';
+          sess.gatewayPaymentId = check.paymentId;
+          sess.verifiedAt = new Date().toISOString();
+        }
+      } catch {
+        // Transient gateway poll error; client retries on next interval
+      }
     }
   }
 
@@ -1734,9 +2068,87 @@ app.get('/api/payments/status/:paymentRef', requireAuth, async (req: AuthedReque
     status: sess.status,
     amount: sess.amount,
     gatewayMode: sess.gatewayMode,
+    payerUpiId: sess.payerUpiId || null,
+    collectRequestedAt: sess.collectRequestedAt || null,
     gatewayPaymentId: sess.gatewayPaymentId || null,
     verifiedAt: sess.verifiedAt || null,
     expiresAt: new Date(sess.expiresAt).toISOString(),
+  });
+});
+
+// Send a Razorpay UPI Collect request to the customer's entered UPI ID (gracefully falls back to QR if collect S2S isn't enabled)
+app.post('/api/payments/upi-collect', requireAuth, async (req: AuthedRequest, res) => {
+  const parsed = z
+    .object({
+      paymentRef: z.string().trim().min(4).max(64),
+      upiId: z
+        .string()
+        .trim()
+        .regex(/^[a-zA-Z0-9._-]{2,}@[a-zA-Z]{2,}$/, 'Enter a valid UPI ID (e.g. yourname@okaxis).'),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Enter a valid UPI ID.' });
+    return;
+  }
+
+  const sess = upiSessions.get(parsed.data.paymentRef);
+  if (!sess) {
+    res.status(404).json({ error: 'Payment session not found or expired.' });
+    return;
+  }
+  if (sess.userId !== req.user!.userId && req.user!.role !== 'SUPER_ADMIN') {
+    res.status(403).json({ error: 'Not authorized for this payment session.' });
+    return;
+  }
+  if (sess.status !== 'PENDING' || Date.now() > sess.expiresAt) {
+    res.status(400).json({ error: 'This payment session is no longer active. Generate a fresh QR.' });
+    return;
+  }
+
+  sess.payerUpiId = parsed.data.upiId;
+
+  if (isRazorpayConfigured() && sess.gatewayMode === 'razorpay') {
+    try {
+      const userDoc = await Store.findUserById(req.user!.userId);
+      const rawPhone = String(userDoc?.phone || '').replace(/\D/g, '').slice(-10);
+      const contact = rawPhone.length === 10 ? rawPhone : '9999999999';
+      const email = String(userDoc?.email || req.user!.email || 'customer@khaoji.local');
+
+      const result = await createRazorpayUpiCollect({
+        paymentRef: sess.paymentRef,
+        amountRupees: sess.amount,
+        upiId: parsed.data.upiId,
+        email,
+        contact,
+      });
+      sess.razorpayOrderId = result.orderId;
+      sess.razorpayPaymentId = result.paymentId;
+      sess.collectRequestedAt = new Date().toISOString();
+
+      res.json({
+        ok: true,
+        mode: 'razorpay_collect',
+        payerUpiId: sess.payerUpiId,
+        message: `Payment request sent to ${sess.payerUpiId}. Approve it in your UPI app — we will confirm automatically.`,
+      });
+      return;
+    } catch (err) {
+      res.json({
+        ok: true,
+        mode: 'qr_fallback',
+        payerUpiId: sess.payerUpiId,
+        message: `${err instanceof Error ? err.message : 'Collect unavailable.'} Your UPI ID is saved — scan the QR or tap Open in UPI app to pay (auto-verification stays active).`,
+      });
+      return;
+    }
+  }
+
+  res.json({
+    ok: true,
+    mode: 'saved',
+    payerUpiId: sess.payerUpiId,
+    message: `UPI ID ${sess.payerUpiId} saved. Scan the QR or tap Open in UPI app to finish paying.`,
   });
 });
 
@@ -5804,6 +6216,9 @@ app.patch('/api/admin/users/:id/role', requireAuth, requireRole(['SUPER_ADMIN'])
     res.status(404).json({ error: 'User not found.' });
     return;
   }
+  if (parsed.data.role === 'DELIVERY_PARTNER') {
+    await AdminStore.ensureDeliveryPartnerProfile(user.id, {}).catch(() => {});
+  }
   await AdminStore.logAudit({
     actorId: req.user!.userId,
     actorRole: req.user!.role,
@@ -6360,6 +6775,17 @@ app.post('/api/onboarding/partner', attachOptionalAuth, async (req: AuthedReques
     email: normalizedEmail,
     area: parsed.data.area,
   });
+
+  if (safeUser) {
+    safeUser = {
+      ...safeUser,
+      partnerInfo: {
+        type: inquiry.type,
+        status: inquiry.status,
+        ...(inquiry.businessName ? { businessName: inquiry.businessName } : {}),
+      },
+    };
+  }
 
   await notifyUsersByRole(
     ['SUPER_ADMIN'],

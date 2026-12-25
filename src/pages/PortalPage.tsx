@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Lock, ShieldCheck, XCircle } from 'lucide-react';
+import { Lock, ShieldCheck } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { apiFetch } from '../lib/api';
 import type { Order, User } from '../lib/types';
@@ -43,7 +43,7 @@ export function PortalPage({
 }: {
   portal: 'restaurant' | 'delivery' | 'admin';
 }) {
-  const { user, setSession, logout, navigate, health, toast } = useApp();
+  const { user, setSession, logout, health, toast } = useApp();
   const [data, setData] = useState<PortalSummary | null>(null);
   const [name, setName] = useState('');
   const [businessName, setBusinessName] = useState('');
@@ -256,13 +256,6 @@ export function PortalPage({
     }
   };
 
-  const pendingUpiOrders = adminOrders.filter(
-    (o) =>
-      o.paymentMethod === 'DIRECT_UPI' &&
-      o.status !== 'CANCELLED' &&
-      (o.paymentStatus === 'VERIFICATION_PENDING' || o.paymentStatus === 'PENDING')
-  );
-
   return (
     <div className={`${portal === 'admin' ? 'max-w-7xl' : 'max-w-5xl'} mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8`}>
       <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
@@ -398,139 +391,11 @@ export function PortalPage({
         </section>
       )}
 
-      {/* Authenticated Super Admin: Direct UPI Payment Verification Queue */}
+      {/* Authenticated Super Admin Console */}
       {portal === 'admin' && isSuperAdmin && (
         <section className="space-y-4">
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <h2 className="font-display text-xl font-semibold">
-                Direct UPI payment verification ({pendingUpiOrders.length} pending)
-              </h2>
-              <p className="text-xs text-zinc-500 mt-0.5">
-                Confirm each 12-digit UTR in your bank or UPI app before approving the order.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={loadAdminOrders}
-              className="px-3 py-1.5 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800"
-            >
-              Refresh orders
-            </button>
-          </div>
-
-          {pendingUpiOrders.length === 0 ? (
-            <div className="p-6 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-500">
-              No Direct UPI orders are currently waiting for verification.
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {pendingUpiOrders.map((order) => (
-                <div
-                  key={order.id}
-                  className="p-5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                >
-                  <div className="space-y-1">
-                    <p className="font-mono text-sm font-semibold">{order.orderNumber}</p>
-                    <p className="text-sm text-zinc-700 dark:text-zinc-300">
-                      {order.restaurantSnapshot.name} ·{' '}
-                      <span className="font-mono font-semibold">₹{order.pricing.grandTotal}</span>
-                    </p>
-                    <p className="text-xs text-zinc-500">
-                      Status: <span className="font-medium">{order.paymentStatus.replace(/_/g, ' ')}</span>
-                      {order.utrReference ? (
-                        <>
-                          {' '}
-                          · UTR:{' '}
-                          <span className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">
-                            {order.utrReference}
-                          </span>
-                        </>
-                      ) : (
-                        ' · Customer has not submitted UTR yet'
-                      )}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      disabled={verifyingOrderId === order.id}
-                      onClick={() => handleVerifyPayment(order.id, 'APPROVE')}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-lg"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      Approve
-                    </button>
-                    <button
-                      type="button"
-                      disabled={verifyingOrderId === order.id}
-                      onClick={() => handleVerifyPayment(order.id, 'REJECT')}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-red-700 dark:text-red-400 border border-red-200 dark:border-red-900 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 rounded-lg"
-                    >
-                      <XCircle className="w-3.5 h-3.5" />
-                      Reject
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* Quick Links to Operations Dashboards & Key Admin Sections */}
-          <div className="flex flex-wrap gap-2.5 pt-2">
-            <button
-              type="button"
-              onClick={() => setAdminTab('delivery')}
-              className="px-3.5 py-2 text-xs font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] rounded-lg"
-            >
-              Manage Delivery Agents
-            </button>
-            <button
-              type="button"
-              onClick={() => setAdminTab('orders')}
-              className="px-3.5 py-2 text-xs font-semibold border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 rounded-lg"
-            >
-              All Orders
-            </button>
-            <button
-              type="button"
-              onClick={() => setAdminTab('complaints')}
-              className="px-3.5 py-2 text-xs font-semibold border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 rounded-lg"
-            >
-              Complaints
-            </button>
-            <button
-              type="button"
-              onClick={() => setAdminTab('earnings')}
-              className="px-3.5 py-2 text-xs font-semibold border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 rounded-lg"
-            >
-              My Earnings
-            </button>
-            <button
-              type="button"
-              onClick={() => setAdminTab('fees')}
-              className="px-3.5 py-2 text-xs font-semibold border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 rounded-lg"
-            >
-              Edit Fees & Commissions
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate('/restaurant-dashboard')}
-              className="px-3.5 py-2 text-xs font-medium text-zinc-600 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 rounded-lg"
-            >
-              Restaurant Ops
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate('/delivery-dashboard')}
-              className="px-3.5 py-2 text-xs font-medium text-zinc-600 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 rounded-lg"
-            >
-              Fleet Ops
-            </button>
-          </div>
-
           {/* Partner Onboarding Applications Queue */}
-          <div className="pt-6 space-y-3">
+          <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2.5">
               <h2 className="font-display text-xl font-semibold">
                 Partner Onboarding Applications ({inquiries.length})

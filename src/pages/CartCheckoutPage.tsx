@@ -92,6 +92,10 @@ export function CartCheckoutPage() {
   const [applyingAdminCoupon, setApplyingAdminCoupon] = useState(false);
   const [simulatingPaid, setSimulatingPaid] = useState(false);
   const [secondsLeft, setSecondsLeft] = useState(900);
+  const [payerUpiId, setPayerUpiId] = useState('');
+  const [upiCollectSending, setUpiCollectSending] = useState(false);
+  const [upiCollectMsg, setUpiCollectMsg] = useState('');
+  const [upiCollectError, setUpiCollectError] = useState('');
   const autoSubmittedRef = useRef<string | null>(null);
 
   // Manual address form for checkout
@@ -209,6 +213,8 @@ export function CartCheckoutPage() {
     });
     autoSubmittedRef.current = null;
     setIntent(res);
+    setUpiCollectMsg('');
+    setUpiCollectError('');
     setPayStatus(res.gatewayMode === 'admin_free' ? 'PAID' : 'PENDING');
     if (res.expiresAt) {
       setSecondsLeft(Math.max(0, Math.floor((new Date(res.expiresAt).getTime() - Date.now()) / 1000)));
@@ -385,6 +391,40 @@ export function CartCheckoutPage() {
       setError(err instanceof Error ? err.message : 'Unable to check payment status.');
     } finally {
       setCheckingStatus(false);
+    }
+  };
+
+  const handleSendUpiCollect = async () => {
+    if (!intent) return;
+    const cleanVpa = payerUpiId.trim();
+    if (!/^[a-zA-Z0-9._-]{2,}@[a-zA-Z]{2,}$/.test(cleanVpa)) {
+      setUpiCollectError('Enter a valid UPI ID (e.g. yourname@okaxis, 9876543210@ybl).');
+      setUpiCollectMsg('');
+      return;
+    }
+    setUpiCollectSending(true);
+    setUpiCollectError('');
+    setUpiCollectMsg('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        mode: 'razorpay_collect' | 'qr_fallback' | 'saved';
+        message: string;
+      }>('/api/payments/upi-collect', {
+        method: 'POST',
+        body: JSON.stringify({ paymentRef: intent.paymentRef, upiId: cleanVpa }),
+      });
+      setUpiCollectMsg(res.message);
+      toast(
+        res.mode === 'razorpay_collect'
+          ? `Collect request sent to ${cleanVpa}`
+          : `UPI ID ${cleanVpa} saved`,
+        res.mode === 'razorpay_collect' ? 'success' : 'info'
+      );
+    } catch (err) {
+      setUpiCollectError(err instanceof Error ? err.message : 'Unable to send UPI request.');
+    } finally {
+      setUpiCollectSending(false);
     }
   };
 
@@ -709,6 +749,51 @@ export function CartCheckoutPage() {
                       </button>
                     )}
                   </div>
+
+                  {/* Pay via Customer UPI ID (Razorpay Collect / VPA input) */}
+                  {payStatus === 'PENDING' && (
+                    <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800 space-y-2">
+                      <label
+                        htmlFor="payer-upi-id"
+                        className="block text-xs font-semibold text-zinc-900 dark:text-zinc-100"
+                      >
+                        Or pay using your UPI ID
+                      </label>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          id="payer-upi-id"
+                          type="text"
+                          value={payerUpiId}
+                          onChange={(e) => {
+                            setPayerUpiId(e.target.value);
+                            if (upiCollectError) setUpiCollectError('');
+                          }}
+                          placeholder="yourname@okaxis (or @ybl, @paytm, @ibl)"
+                          autoComplete="off"
+                          className="flex-1 px-3 py-2 text-xs font-mono rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#D9480F]"
+                        />
+                        <button
+                          type="button"
+                          disabled={upiCollectSending || !payerUpiId.trim()}
+                          onClick={handleSendUpiCollect}
+                          className="px-4 py-2 text-xs font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] disabled:bg-zinc-300 dark:disabled:bg-zinc-700 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0 transition-colors"
+                        >
+                          {upiCollectSending ? 'Sending…' : 'Send UPI request'}
+                        </button>
+                      </div>
+                      {upiCollectError && (
+                        <p className="text-[11px] text-red-700 dark:text-red-400">{upiCollectError}</p>
+                      )}
+                      {upiCollectMsg && (
+                        <p className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                          {upiCollectMsg}
+                        </p>
+                      )}
+                      <p className="text-[11px] text-zinc-500">
+                        Enter your UPI ID to receive a collect request in Google Pay, PhonePe, Paytm, or BHIM (when enabled on your Razorpay account).
+                      </p>
+                    </div>
+                  )}
 
                   {isAdmin && intent.gatewayMode === 'direct_upi' && payStatus === 'PENDING' && (
                     <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800">

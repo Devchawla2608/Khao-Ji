@@ -179,6 +179,27 @@ export interface PartnerInquiry {
   status: 'PENDING' | 'APPROVED' | 'REJECTED';
 }
 
+export interface PendingRegistration {
+  name: string;
+  email: string;
+  phone?: string;
+  passwordHash: string;
+  role: 'CUSTOMER';
+  partnerApplication?: {
+    type: 'RESTAURANT' | 'DELIVERY';
+    businessName?: string;
+    area: string;
+  };
+  termsAcceptedAt: string;
+  privacyAcceptedAt: string;
+  policyVersion: string;
+  referralCode?: string;
+  codeHash: string;
+  expiresAt: number;
+  attempts: number;
+  lastSentAt: number;
+}
+
 // Ephemeral preview store (used strictly when MONGODB_URI is not yet configured)
 export const mem = {
   users: [] as StoredUser[],
@@ -190,6 +211,7 @@ export const mem = {
   notifications: [] as StoredNotification[],
   otps: {} as Record<string, { otpHash: string; expiresAt: number; attempts: number; lastSentAt: number }>,
   emailVerifications: {} as Record<string, { codeHash: string; expiresAt: number; attempts: number; lastSentAt: number }>,
+  pendingRegistrations: {} as Record<string, PendingRegistration>,
   partnerInquiries: [] as PartnerInquiry[],
   partnerOnline: {} as Record<string, boolean>,
   fcmTokens: {} as Record<string, string[]>,
@@ -493,55 +515,141 @@ export const Store = {
   },
 
   async searchGlobal(query: string) {
-    const q = query.trim().toLowerCase();
+    const q = query.trim().toLowerCase().replace(/\s+/g, ' ');
     const restaurants = await this.listRestaurants({});
-    const dishes = await this.listFeaturedDishes(50);
+
+    let allDishes: any[] = [];
+    if (useMongo()) {
+      const docs = await Models.FoodItem.find({ isAvailable: true })
+        .limit(500)
+        .populate('restaurantId', 'name slug isOpen isPureVeg avgPrepTimeMins')
+        .populate('categoryId', 'name')
+        .lean();
+      if (docs.length > 0) {
+        allDishes = docs.map((d: any) => ({
+          id: String(d._id),
+          name: d.name,
+          description: d.description || '',
+          imageUrl: d.imageUrl,
+          price: d.price,
+          discountedPrice: d.discountedPrice,
+          isVeg: d.isVeg,
+          isBestseller: d.isBestseller,
+          categoryName: d.categoryId?.name || d.categoryName || '',
+          tags: Array.isArray(d.tags) ? d.tags : [],
+          restaurantId: String(d.restaurantId?._id || d.restaurantId),
+          restaurantName: d.restaurantId?.name || 'Kitchen',
+          restaurantSlug: d.restaurantId?.slug || '',
+          avgPrepTimeMins: d.restaurantId?.avgPrepTimeMins || 25,
+        }));
+      }
+    }
+    if (allDishes.length === 0) {
+      allDishes = DEMO_MENU_ITEMS.map((i) => {
+        const r = restaurants.find((x) => x.id === i.restaurantId);
+        return {
+          ...i,
+          restaurantName: r?.name || 'Demo Kitchen',
+          restaurantSlug: r?.slug || '',
+          avgPrepTimeMins: r?.avgPrepTimeMins || 25,
+        };
+      });
+    }
 
     if (!q) {
       return {
         restaurants: restaurants.slice(0, 6),
-        dishes: DEMO_MENU_ITEMS.slice(0, 6).map((i) => {
-          const r = restaurants.find((x) => x.id === i.restaurantId);
-          return { ...i, restaurantName: r?.name || '', restaurantSlug: r?.slug || '' };
-        }),
+        dishes: allDishes.slice(0, 6),
         cuisines: ['North Indian', 'Biryani', 'South Indian', 'Street Food', 'Cafe', 'Chaat'],
       };
     }
 
-    // Simple typo-tolerant bigram overlap scorer
-    const score = (text: string) => {
-      const t = text.toLowerCase();
-      if (t.includes(q)) return 10;
-      if (q.length < 3) return 0;
-      const qWords = q.split(/\s+/);
-      let hits = 0;
-      for (const w of qWords) {
-        if (t.includes(w.slice(0, Math.max(3, w.length - 1)))) hits += 2;
+    const qWords = q.split(' ').filter(Boolean);
+
+    const isWithinEditDistanceOne = (a: string, b: string): boolean => {
+      if (Math.abs(a.length - b.length) > 1) return false;
+      if (a === b) return true;
+      let i = 0;
+      let j = 0;
+      let edits = 0;
+      while (i < a.length && j < b.length) {
+        if (a[i] === b[j]) {
+          i++;
+          j++;
+        } else {
+          edits++;
+          if (edits > 1) return false;
+          if (a.length > b.length) i++;
+          else if (b.length > a.length) j++;
+          else {
+            i++;
+            j++;
+          }
+        }
       }
-      return hits;
+      if (i < a.length || j < b.length) edits++;
+      return edits <= 1;
+    };
+
+    const score = (text: string, weight = 1) => {
+      const t = (text || '').toLowerCase();
+      if (!t) return 0;
+      if (t.includes(q)) return 25 * weight;
+
+      const tWords = t.split(/[^a-z0-9]+/).filter(Boolean);
+      let matchedWords = 0;
+      let wordScore = 0;
+
+      for (const qw of qWords) {
+        if (qw.length < 2) continue;
+        if (t.includes(qw)) {
+          matchedWords++;
+          wordScore += 8;
+        } else if (qw.length >= 4 && tWords.some((tw) => isWithinEditDistanceOne(qw, tw))) {
+          matchedWords++;
+          wordScore += 5;
+        } else if (qw.length >= 4 && tWords.some((tw) => tw.startsWith(qw.slice(0, 3)) && isWithinEditDistanceOne(qw, tw.slice(0, qw.length)))) {
+          matchedWords++;
+          wordScore += 3;
+        }
+      }
+
+      if (matchedWords === 0) return 0;
+      const allMatchedBonus = qWords.length > 1 && matchedWords === qWords.length ? 10 : 0;
+      return (wordScore + allMatchedBonus) * weight;
     };
 
     const matchedRests = restaurants
-      .map((r) => ({ r, s: Math.max(score(r.name), score(r.cuisines.join(' ')), score(r.category)) }))
+      .map((r) => ({
+        r,
+        s: Math.max(
+          score(r.name, 2),
+          score(r.cuisines.join(' '), 1.4),
+          score(r.category, 1.2),
+          score(r.description || '', 0.6)
+        ),
+      }))
       .filter((x) => x.s > 0)
       .sort((a, b) => b.s - a.s)
       .map((x) => x.r);
 
-    const sourceDishes = useMongo()
-      ? dishes
-      : DEMO_MENU_ITEMS.map((i) => {
-          const r = restaurants.find((x) => x.id === i.restaurantId);
-          return { ...i, restaurantName: r?.name || '', restaurantSlug: r?.slug || '' };
-        });
-
-    const matchedDishes = sourceDishes
-      .map((d: any) => ({ d, s: Math.max(score(d.name), score(d.description || ''), score(d.categoryName || '')) }))
+    const matchedDishes = allDishes
+      .map((d: any) => ({
+        d,
+        s: Math.max(
+          score(d.name, 2.2),
+          score(d.categoryName || '', 1.2),
+          score(Array.isArray(d.tags) ? d.tags.join(' ') : '', 1.1),
+          score(d.description || '', 0.8),
+          score(d.restaurantName || '', 0.6)
+        ),
+      }))
       .filter((x) => x.s > 0)
       .sort((a, b) => b.s - a.s)
       .map((x) => x.d);
 
     const allCuisines = [...new Set(restaurants.flatMap((r) => r.cuisines))];
-    const matchedCuisines = allCuisines.filter((c) => score(c) > 0);
+    const matchedCuisines = allCuisines.filter((c) => score(c, 1) > 0);
 
     return {
       restaurants: matchedRests,
@@ -1066,6 +1174,7 @@ export const Store = {
 
   otpStore: mem.otps,
   emailVerificationStore: mem.emailVerifications,
+  pendingRegistrationStore: mem.pendingRegistrations,
 
   async setUserVerified(userId: string): Promise<StoredUser | null> {
     if (useMongo() && /^[a-f0-9]{24}$/i.test(userId)) {

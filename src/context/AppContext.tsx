@@ -200,9 +200,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const refreshUser = useCallback(async () => {
     try {
-      const data = await apiFetch<{ user: User }>('/api/auth/me');
+      const data = await apiFetch<{ user: User; token?: string }>('/api/auth/me');
+      if (data.token) setAuthToken(data.token);
       setUser(data.user);
-      refreshFavorites();
+      if (data.user.role === 'CUSTOMER' && !data.user.partnerInfo) {
+        refreshFavorites();
+      }
     } catch {
       setUser(null);
     }

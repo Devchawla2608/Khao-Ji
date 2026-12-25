@@ -1,14 +1,17 @@
 import React, { useState } from 'react';
 import {
+  Bike,
   Heart,
   Home,
   LocateFixed,
+  LogOut,
   MapPin,
   Minus,
   Moon,
   Plus,
   Search,
   ShoppingBag,
+  Store,
   Sun,
   Trash2,
   User as UserIcon,
@@ -16,6 +19,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { formatINR } from '../lib/api';
+import { getPartnerTypeForUser } from '../lib/types';
 import { ConfirmDialog, DietMark } from './UI';
 import { PlaceAutocompleteInput } from './GoogleMapView';
 
@@ -26,6 +30,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
     dark,
     toggleTheme,
     user,
+    logout,
     cart,
     cartDrawerOpen,
     setCartDrawerOpen,
@@ -45,12 +50,29 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const totalItems = cart.items.reduce((sum, i) => sum + i.quantity, 0);
 
-  const navItems = [
-    { label: 'Discover', href: '/' },
-    { label: 'Restaurants', href: '/restaurants' },
-    { label: 'Offers', href: '/offers' },
-    { label: 'Orders', href: '/orders' },
-  ];
+  const partnerType = getPartnerTypeForUser(user);
+  const isPartner = partnerType !== null;
+  const partnerHome =
+    partnerType === 'RESTAURANT'
+      ? '/restaurant-dashboard'
+      : partnerType === 'DELIVERY'
+      ? '/delivery-dashboard'
+      : '/';
+
+  const navItems = partnerType
+    ? [
+        {
+          label: partnerType === 'RESTAURANT' ? 'Kitchen Dashboard' : 'Delivery Dashboard',
+          href: partnerHome,
+        },
+        { label: 'Account', href: '/profile' },
+      ]
+    : [
+        { label: 'Discover', href: '/' },
+        { label: 'Restaurants', href: '/restaurants' },
+        { label: 'Offers', href: '/offers' },
+        { label: 'Orders', href: '/orders' },
+      ];
 
   const isActive = (href: string) =>
     href === '/' ? path === '/' : path.startsWith(href);
@@ -99,7 +121,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
           {/* Zone 1: Single text element wordmark */}
           <button
             type="button"
-            onClick={() => navigate('/')}
+            onClick={() => navigate(isPartner ? partnerHome : '/')}
             className="font-display text-2xl font-bold tracking-tight text-zinc-900 dark:text-white whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D9480F] rounded"
           >
             Khao Ji
@@ -126,202 +148,261 @@ export function Layout({ children }: { children: React.ReactNode }) {
             ))}
           </nav>
 
-          {/* Zone 3: 1 primary action */}
-          <button
-            type="button"
-            onClick={() => setCartDrawerOpen(true)}
-            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] rounded-lg transition-colors whitespace-nowrap shrink-0"
-          >
-            <ShoppingBag className="w-4 h-4" />
-            <span className="tabular-nums">
-              {totalItems > 0 ? `Cart (${totalItems})` : 'Cart'}
-            </span>
-          </button>
+          {/* Zone 3: 1 primary action (Sign out for partners, Cart for customers) */}
+          {isPartner ? (
+            <button
+              type="button"
+              onClick={logout}
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-zinc-700 dark:text-zinc-200 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <LogOut className="w-4 h-4" />
+              <span>Sign out</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setCartDrawerOpen(true)}
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <ShoppingBag className="w-4 h-4" />
+              <span className="tabular-nums">
+                {totalItems > 0 ? `Cart (${totalItems})` : 'Cart'}
+              </span>
+            </button>
+          )}
         </div>
       </header>
 
-      {/* Contextual utility strip (location, search trigger, account, theme) — kept outside header */}
+      {/* Contextual utility strip — partner mode shows role badge & account; customer mode shows location/search/saved */}
       <div className="bg-white dark:bg-[#141418] border-b border-zinc-200/80 dark:border-zinc-800/80">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-11 flex items-center justify-between gap-4 text-xs sm:text-sm">
-          <button
-            type="button"
-            onClick={() => setLocationModalOpen(true)}
-            className="inline-flex items-center gap-1.5 text-zinc-700 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white transition-colors min-w-0 truncate"
-          >
-            <MapPin className="w-3.5 h-3.5 text-[#D9480F] shrink-0" />
-            <span className="truncate font-medium">{location.label}</span>
-            <span className="hidden sm:inline text-zinc-400">· Change</span>
-          </button>
-
-          <div className="flex items-center gap-4 shrink-0">
-            {user?.role === 'DELIVERY_PARTNER' && (
+        {isPartner ? (
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-11 flex items-center justify-between gap-4 text-xs sm:text-sm">
+            <span className="inline-flex items-center gap-2 font-medium text-[#D9480F]">
+              {partnerType === 'RESTAURANT' ? (
+                <Store className="w-4 h-4 shrink-0" />
+              ) : (
+                <Bike className="w-4 h-4 shrink-0" />
+              )}
+              <span>
+                {partnerType === 'RESTAURANT' ? 'Restaurant Partner Portal' : 'Delivery Partner Portal'}
+                {user?.role === 'CUSTOMER' && user?.partnerInfo?.status === 'PENDING'
+                  ? ' · Pending Approval'
+                  : ''}
+              </span>
+            </span>
+            <div className="flex items-center gap-4 shrink-0">
               <button
                 type="button"
-                onClick={() => navigate('/delivery-dashboard')}
-                className="text-xs font-semibold text-[#D9480F] hover:underline whitespace-nowrap shrink-0"
+                onClick={() => navigate('/profile')}
+                className="inline-flex items-center gap-1.5 text-zinc-700 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white font-medium whitespace-nowrap shrink-0"
               >
-                Delivery Panel
+                <UserIcon className="w-3.5 h-3.5" />
+                <span>{user ? user.name.split(' ')[0] : 'Account'}</span>
               </button>
-            )}
-            {user?.role === 'RESTAURANT_OWNER' && (
               <button
                 type="button"
-                onClick={() => navigate('/restaurant-dashboard')}
-                className="text-xs font-semibold text-[#D9480F] hover:underline whitespace-nowrap shrink-0"
+                onClick={toggleTheme}
+                aria-label={dark ? 'Switch to light mode' : 'Switch to dark mode'}
+                className="p-1.5 rounded-md text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
               >
-                Kitchen Panel
+                {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
               </button>
-            )}
-            {user?.role === 'SUPER_ADMIN' && (
-              <button
-                type="button"
-                onClick={() => navigate('/admin')}
-                className="text-xs font-semibold text-[#D9480F] hover:underline whitespace-nowrap shrink-0"
-              >
-                Admin Console
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => navigate('/search')}
-              className="inline-flex items-center gap-1.5 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white whitespace-nowrap shrink-0"
-            >
-              <Search className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Search</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => navigate('/favorites')}
-              className="inline-flex items-center gap-1.5 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white whitespace-nowrap shrink-0"
-            >
-              <Heart className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Saved</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => navigate(user ? '/profile' : '/login')}
-              className="inline-flex items-center gap-1.5 text-zinc-700 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white font-medium whitespace-nowrap shrink-0"
-            >
-              <UserIcon className="w-3.5 h-3.5" />
-              <span>{user ? user.name.split(' ')[0] : 'Sign in'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={toggleTheme}
-              aria-label={dark ? 'Switch to light mode' : 'Switch to dark mode'}
-              className="p-1.5 rounded-md text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
-            >
-              {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-            </button>
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-11 flex items-center justify-between gap-4 text-xs sm:text-sm">
+            <button
+              type="button"
+              onClick={() => setLocationModalOpen(true)}
+              className="inline-flex items-center gap-1.5 text-zinc-700 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white transition-colors min-w-0 truncate"
+            >
+              <MapPin className="w-3.5 h-3.5 text-[#D9480F] shrink-0" />
+              <span className="truncate font-medium">{location.label}</span>
+              <span className="hidden sm:inline text-zinc-400">· Change</span>
+            </button>
+
+            <div className="flex items-center gap-4 shrink-0">
+              {user?.role === 'SUPER_ADMIN' && (
+                <button
+                  type="button"
+                  onClick={() => navigate('/admin')}
+                  className="text-xs font-semibold text-[#D9480F] hover:underline whitespace-nowrap shrink-0"
+                >
+                  Admin Console
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => navigate('/search')}
+                className="inline-flex items-center gap-1.5 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white whitespace-nowrap shrink-0"
+              >
+                <Search className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Search</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => navigate('/favorites')}
+                className="inline-flex items-center gap-1.5 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white whitespace-nowrap shrink-0"
+              >
+                <Heart className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Saved</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => navigate(user ? '/profile' : '/login')}
+                className="inline-flex items-center gap-1.5 text-zinc-700 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white font-medium whitespace-nowrap shrink-0"
+              >
+                <UserIcon className="w-3.5 h-3.5" />
+                <span>{user ? user.name.split(' ')[0] : 'Sign in'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={toggleTheme}
+                aria-label={dark ? 'Switch to light mode' : 'Switch to dark mode'}
+                className="p-1.5 rounded-md text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+              >
+                {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Main Content */}
       <main className="flex-1 w-full pb-16 md:pb-0">{children}</main>
 
-      {/* Clean Editorial Footer with Phase 2-4 Portal Links */}
-      <footer className="mt-16 border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#141418]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-8">
-          <div>
-            <p className="font-display text-xl font-bold text-zinc-900 dark:text-white">Khao Ji</p>
-            <p className="mt-2 text-sm text-zinc-600 dark:text-zinc-400 leading-relaxed max-w-xs">
-              Local food discovery and delivery built for{' '}
-              {health?.serviceArea.city || 'your hometown'},{' '}
-              {health?.serviceArea.state || 'India'}. Prices in INR (₹) · IST.
+      {/* Footer (compact for partners; full discovery footer for customers) */}
+      {isPartner ? (
+        <footer className="mt-12 border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#141418]">
+          <div className="py-5 px-4 sm:px-6 lg:px-8 max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-zinc-500">
+            <p>
+              © {new Date().getFullYear()} Khao Ji ·{' '}
+              {partnerType === 'RESTAURANT' ? 'Restaurant Partner Portal' : 'Delivery Partner Portal'}
+            </p>
+            <button
+              type="button"
+              onClick={logout}
+              className="text-xs font-medium text-zinc-600 dark:text-zinc-400 hover:text-[#D9480F]"
+            >
+              Sign out
+            </button>
+          </div>
+        </footer>
+      ) : (
+        <footer className="mt-16 border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#141418]">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-8">
+            <div>
+              <p className="font-display text-xl font-bold text-zinc-900 dark:text-white">Khao Ji</p>
+              <p className="mt-2 text-sm text-zinc-600 dark:text-zinc-400 leading-relaxed max-w-xs">
+                Local food discovery and delivery built for{' '}
+                {health?.serviceArea.city || 'your hometown'},{' '}
+                {health?.serviceArea.state || 'India'}. Prices in INR (₹) · IST.
+              </p>
+            </div>
+
+            <div>
+              <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Explore</p>
+              <ul className="mt-3 space-y-2 text-sm text-zinc-600 dark:text-zinc-400">
+                <li>
+                  <button type="button" onClick={() => navigate('/restaurants')} className="hover:text-zinc-900 dark:hover:text-white">
+                    All kitchens
+                  </button>
+                </li>
+                <li>
+                  <button type="button" onClick={() => navigate('/search')} className="hover:text-zinc-900 dark:hover:text-white">
+                    Search dishes
+                  </button>
+                </li>
+                <li>
+                  <button type="button" onClick={() => navigate('/offers')} className="hover:text-zinc-900 dark:hover:text-white">
+                    Offers & coupons
+                  </button>
+                </li>
+                <li>
+                  <button type="button" onClick={() => navigate('/orders')} className="hover:text-zinc-900 dark:hover:text-white">
+                    Track orders
+                  </button>
+                </li>
+              </ul>
+            </div>
+
+            <div>
+              <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Account</p>
+              <ul className="mt-3 space-y-2 text-sm text-zinc-600 dark:text-zinc-400">
+                <li>
+                  <button type="button" onClick={() => navigate('/profile')} className="hover:text-zinc-900 dark:hover:text-white">
+                    Profile & loyalty
+                  </button>
+                </li>
+                <li>
+                  <button type="button" onClick={() => navigate('/addresses')} className="hover:text-zinc-900 dark:hover:text-white">
+                    Saved addresses
+                  </button>
+                </li>
+                <li>
+                  <button type="button" onClick={() => navigate('/favorites')} className="hover:text-zinc-900 dark:hover:text-white">
+                    Saved kitchens
+                  </button>
+                </li>
+              </ul>
+            </div>
+
+            <div>
+              <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Platform portals</p>
+              <ul className="mt-3 space-y-2 text-sm text-zinc-600 dark:text-zinc-400">
+                <li>
+                  <button type="button" onClick={() => navigate('/restaurant-dashboard')} className="hover:text-zinc-900 dark:hover:text-white">
+                    Restaurant owner dashboard
+                  </button>
+                </li>
+                <li>
+                  <button type="button" onClick={() => navigate('/delivery-dashboard')} className="hover:text-zinc-900 dark:hover:text-white">
+                    Delivery partner dashboard
+                  </button>
+                </li>
+                <li>
+                  <button type="button" onClick={() => navigate('/admin')} className="hover:text-zinc-900 dark:hover:text-white">
+                    Super admin console
+                  </button>
+                </li>
+              </ul>
+            </div>
+          </div>
+          <div className="border-t border-zinc-200 dark:border-zinc-800 py-5 px-4 sm:px-6 lg:px-8 max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-zinc-500">
+            <p>© {new Date().getFullYear()} Khao Ji. All rights reserved.</p>
+            <p>
+              Maps powered by Google Maps Platform · MongoDB Atlas architecture ready
             </p>
           </div>
+        </footer>
+      )}
 
-          <div>
-            <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Explore</p>
-            <ul className="mt-3 space-y-2 text-sm text-zinc-600 dark:text-zinc-400">
-              <li>
-                <button type="button" onClick={() => navigate('/restaurants')} className="hover:text-zinc-900 dark:hover:text-white">
-                  All kitchens
-                </button>
-              </li>
-              <li>
-                <button type="button" onClick={() => navigate('/search')} className="hover:text-zinc-900 dark:hover:text-white">
-                  Search dishes
-                </button>
-              </li>
-              <li>
-                <button type="button" onClick={() => navigate('/offers')} className="hover:text-zinc-900 dark:hover:text-white">
-                  Offers & coupons
-                </button>
-              </li>
-              <li>
-                <button type="button" onClick={() => navigate('/orders')} className="hover:text-zinc-900 dark:hover:text-white">
-                  Track orders
-                </button>
-              </li>
-            </ul>
-          </div>
-
-          <div>
-            <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Account</p>
-            <ul className="mt-3 space-y-2 text-sm text-zinc-600 dark:text-zinc-400">
-              <li>
-                <button type="button" onClick={() => navigate('/profile')} className="hover:text-zinc-900 dark:hover:text-white">
-                  Profile & loyalty
-                </button>
-              </li>
-              <li>
-                <button type="button" onClick={() => navigate('/addresses')} className="hover:text-zinc-900 dark:hover:text-white">
-                  Saved addresses
-                </button>
-              </li>
-              <li>
-                <button type="button" onClick={() => navigate('/favorites')} className="hover:text-zinc-900 dark:hover:text-white">
-                  Saved kitchens
-                </button>
-              </li>
-            </ul>
-          </div>
-
-          <div>
-            <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Platform portals</p>
-            <ul className="mt-3 space-y-2 text-sm text-zinc-600 dark:text-zinc-400">
-              <li>
-                <button type="button" onClick={() => navigate('/restaurant-dashboard')} className="hover:text-zinc-900 dark:hover:text-white">
-                  Restaurant owner dashboard
-                </button>
-              </li>
-              <li>
-                <button type="button" onClick={() => navigate('/delivery-dashboard')} className="hover:text-zinc-900 dark:hover:text-white">
-                  Delivery partner dashboard
-                </button>
-              </li>
-              <li>
-                <button type="button" onClick={() => navigate('/admin')} className="hover:text-zinc-900 dark:hover:text-white">
-                  Super admin console
-                </button>
-              </li>
-            </ul>
-          </div>
-        </div>
-        <div className="border-t border-zinc-200 dark:border-zinc-800 py-5 px-4 sm:px-6 lg:px-8 max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-zinc-500">
-          <p>© {new Date().getFullYear()} Khao Ji. All rights reserved.</p>
-          <p>
-            Maps powered by Google Maps Platform · MongoDB Atlas architecture ready
-          </p>
-        </div>
-      </footer>
-
-      {/* Mobile Bottom Nav (compact <= 56px, well within 15% mobile height cap) */}
+      {/* Mobile Bottom Nav */}
       <nav
         aria-label="Mobile"
-        className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-white dark:bg-[#141418] border-t border-zinc-200 dark:border-zinc-800 grid grid-cols-4 text-[11px] font-medium"
+        className={`md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-white dark:bg-[#141418] border-t border-zinc-200 dark:border-zinc-800 grid ${
+          isPartner ? 'grid-cols-2' : 'grid-cols-4'
+        } text-[11px] font-medium`}
       >
-        {[
-          { label: 'Home', href: '/', Icon: Home },
-          { label: 'Explore', href: '/restaurants', Icon: Search },
-          { label: 'Orders', href: '/orders', Icon: ShoppingBag },
-          { label: 'Account', href: user ? '/profile' : '/login', Icon: UserIcon },
-        ].map(({ label, href, Icon }) => {
+        {(isPartner
+          ? [
+              {
+                label: partnerType === 'RESTAURANT' ? 'Kitchen' : 'Delivery',
+                href: partnerHome,
+                Icon: partnerType === 'RESTAURANT' ? Store : Bike,
+              },
+              { label: 'Account', href: '/profile', Icon: UserIcon },
+            ]
+          : [
+              { label: 'Home', href: '/', Icon: Home },
+              { label: 'Explore', href: '/restaurants', Icon: Search },
+              { label: 'Orders', href: '/orders', Icon: ShoppingBag },
+              { label: 'Account', href: user ? '/profile' : '/login', Icon: UserIcon },
+            ]
+        ).map(({ label, href, Icon }) => {
           const active = isActive(href);
           return (
             <button
@@ -339,8 +420,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
         })}
       </nav>
 
-      {/* Slide-Over Cart Drawer */}
-      {cartDrawerOpen && (
+      {/* Slide-Over Cart Drawer (customers only) */}
+      {!isPartner && cartDrawerOpen && (
         <div className="fixed inset-0 z-[65] flex justify-end bg-black/50">
           <div className="w-full max-w-md bg-white dark:bg-zinc-900 h-full flex flex-col shadow-2xl border-l border-zinc-200 dark:border-zinc-800">
             <div className="flex items-center justify-between px-6 py-4 border-b border-zinc-200 dark:border-zinc-800">
@@ -510,19 +591,19 @@ export function Layout({ children }: { children: React.ReactNode }) {
               <div className="flex flex-wrap gap-2">
                 {[
                   {
-                    label: health?.serviceArea.city || 'Central Zone',
-                    lat: health?.serviceArea.center.lat || 26.9124,
-                    lng: health?.serviceArea.center.lng || 75.7873,
+                    label: health?.serviceArea.city || 'Anupgarh',
+                    lat: health?.serviceArea.center.lat || 29.1903,
+                    lng: health?.serviceArea.center.lng || 73.2089,
                   },
                   {
                     label: 'East Market (Demo Zone)',
-                    lat: (health?.serviceArea.center.lat || 26.9124) + 0.012,
-                    lng: (health?.serviceArea.center.lng || 75.7873) - 0.01,
+                    lat: (health?.serviceArea.center.lat || 29.1903) + 0.012,
+                    lng: (health?.serviceArea.center.lng || 73.2089) - 0.01,
                   },
                   {
                     label: 'West Boulevard (Demo Zone)',
-                    lat: (health?.serviceArea.center.lat || 26.9124) - 0.008,
-                    lng: (health?.serviceArea.center.lng || 75.7873) + 0.014,
+                    lat: (health?.serviceArea.center.lat || 29.1903) - 0.008,
+                    lng: (health?.serviceArea.center.lng || 73.2089) + 0.014,
                   },
                 ].map((zone) => (
                   <button

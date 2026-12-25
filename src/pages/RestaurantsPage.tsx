@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { List, Map as MapIcon, SlidersHorizontal, X } from 'lucide-react';
+import { AlertTriangle, List, Map as MapIcon, SlidersHorizontal, X } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { apiFetch } from '../lib/api';
 import type { Restaurant } from '../lib/types';
@@ -7,7 +7,7 @@ import { RestaurantCard, SkeletonCard } from '../components/UI';
 import { RestaurantDiscoveryMap } from '../components/GoogleMapView';
 
 export function RestaurantsPage() {
-  const { navigate, location, favorites, toggleFavorite } = useApp();
+  const { navigate, location, setLocation, favorites, toggleFavorite, health } = useApp();
   const initialParams = useMemo(() => new URLSearchParams(window.location.search), []);
 
   const [restaurants, setRestaurants] = useState<Restaurant[]>([]);
@@ -81,8 +81,45 @@ export function RestaurantsPage() {
     setSort('popularity');
   };
 
+  const serviceableCount = restaurants.filter((r) => r.serviceable).length;
+  const isLocationUnserviceable =
+    !loading && restaurants.length > 0 && serviceableCount === 0;
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
+      {isLocationUnserviceable && (
+        <div
+          role="alert"
+          className="p-4 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div className="text-sm">
+              <p className="font-semibold">
+                This location ({location.label}) is not serviceable
+              </p>
+              <p className="text-xs text-amber-800 dark:text-amber-200 mt-0.5">
+                None of our kitchens currently deliver to {location.label}. Try switching to {health?.serviceArea.city || 'Anupgarh'} or placing a takeaway order.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              setLocation({
+                label: health?.serviceArea.city || 'Anupgarh',
+                lat: health?.serviceArea.center.lat || 29.1903,
+                lng: health?.serviceArea.center.lng || 73.2089,
+                source: 'manual',
+              })
+            }
+            className="px-3.5 py-2 text-xs font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] rounded-lg whitespace-nowrap shrink-0"
+          >
+            Switch to {health?.serviceArea.city || 'Anupgarh'}
+          </button>
+        </div>
+      )}
+
       {/* Header & View Toggle */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
@@ -90,7 +127,9 @@ export function RestaurantsPage() {
             All kitchens
           </h1>
           <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-            Showing {restaurants.length} demo kitchens near {location.label}
+            {isLocationUnserviceable
+              ? `0 kitchens deliver to ${location.label} · showing ${restaurants.length} out-of-area kitchens`
+              : `Showing ${restaurants.length} kitchens near ${location.label}`}
           </p>
         </div>
 

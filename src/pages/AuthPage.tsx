@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Bike, MailCheck, Store, User as UserIcon } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { ApiError, apiFetch } from '../lib/api';
-import type { User } from '../lib/types';
+import { getHomeRouteForUser, type User } from '../lib/types';
 
 interface DemoAccountOption {
   key: 'CUSTOMER' | 'RESTAURANT_OWNER' | 'DELIVERY_PARTNER';
@@ -11,13 +11,6 @@ interface DemoAccountOption {
   name: string;
   email: string;
   redirectTo: string;
-}
-
-function getHomeRouteForRole(role?: string): string {
-  if (role === 'SUPER_ADMIN') return '/admin';
-  if (role === 'RESTAURANT_OWNER') return '/restaurant-dashboard';
-  if (role === 'DELIVERY_PARTNER') return '/delivery-dashboard';
-  return '/';
 }
 
 export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
@@ -79,7 +72,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
       );
       setSession(res.token, res.user);
       toast(`Previewing ${acct.label} dashboard as ${res.user.name}`, 'success');
-      navigate(res.redirectTo || getHomeRouteForRole(res.user.role));
+      navigate(res.redirectTo || getHomeRouteForUser(res.user));
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Unable to start demo session', 'error');
     } finally {
@@ -105,7 +98,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
         });
         setSession(res.token, res.user);
         toast(`Welcome back, ${res.user.name}`, 'success');
-        navigate(getHomeRouteForRole(res.user.role));
+        navigate(getHomeRouteForUser(res.user));
         return;
       }
 
@@ -167,6 +160,15 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
           termsAccepted: true,
           policyVersion: '2026-01',
           referralCode: referralCode.trim().toUpperCase() || undefined,
+          ...(partnerPayload
+            ? {
+                partnerApplication: {
+                  type: partnerPayload.type,
+                  businessName: partnerPayload.businessName,
+                  area: partnerPayload.area,
+                },
+              }
+            : {}),
         }),
       });
 
@@ -177,8 +179,8 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
         setEmailVerifyNotice(res.message || `Enter the 6-digit code sent to ${target}.`);
         setDevEmailCode(res.devPreviewCode || null);
         setEmailCode('');
-        setResendCooldown(60);
-        toast('Verify your email to activate your account.', 'info');
+        setResendCooldown(!res.sent && !res.devPreviewCode ? 0 : 60);
+        toast('Enter the verification code to create your account.', 'info');
         return;
       }
 
@@ -206,7 +208,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
           return;
         }
         toast('Account created!', 'success');
-        navigate(getHomeRouteForRole(res.user.role));
+        navigate(getHomeRouteForUser(res.user));
       }
     } catch (err) {
       if (err instanceof ApiError && err.code === 'EMAIL_NOT_VERIFIED') {
@@ -231,7 +233,11 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
     setError('');
     setSubmitting(true);
     try {
-      const res = await apiFetch<{ token: string; user: User }>('/api/auth/email/verify', {
+      const res = await apiFetch<{
+        token: string;
+        user: User;
+        partnerApplicationCreated?: boolean;
+      }>('/api/auth/email/verify', {
         method: 'POST',
         body: JSON.stringify({ email: verifyPendingEmail, code: emailCode.trim() }),
       });
@@ -241,20 +247,24 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
       if (pendingPartnerApp) {
         const partnerPayload = pendingPartnerApp;
         setPendingPartnerApp(null);
-        try {
-          await apiFetch('/api/onboarding/partner', {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${res.token}` },
-            body: JSON.stringify(partnerPayload),
-          });
+        if (res.partnerApplicationCreated) {
           toast('Email verified and partner application submitted for Super Admin review.', 'success');
-        } catch (partnerErr) {
-          toast(
-            partnerErr instanceof Error
-              ? `Email verified, but application failed: ${partnerErr.message}`
-              : 'Email verified — please submit your partner application on the dashboard.',
-            'info'
-          );
+        } else {
+          try {
+            await apiFetch('/api/onboarding/partner', {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${res.token}` },
+              body: JSON.stringify(partnerPayload),
+            });
+            toast('Email verified and partner application submitted for Super Admin review.', 'success');
+          } catch (partnerErr) {
+            toast(
+              partnerErr instanceof Error
+                ? `Email verified, but application failed: ${partnerErr.message}`
+                : 'Email verified — please submit your partner application on the dashboard.',
+              'info'
+            );
+          }
         }
         navigate(
           partnerPayload.type === 'RESTAURANT' ? '/restaurant-dashboard' : '/delivery-dashboard'
@@ -262,7 +272,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
         return;
       }
       toast(`Email verified! Welcome, ${res.user.name}.`, 'success');
-      navigate(getHomeRouteForRole(res.user.role));
+      navigate(getHomeRouteForUser(res.user));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Invalid verification code.');
     } finally {
@@ -295,6 +305,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
 
   const handleRequestOtp = async () => {
     setError('');
+    setPreviewOtp(null);
     setSubmitting(true);
     try {
       const res = await apiFetch<{ sent: boolean; message: string; devPreviewOtp?: string }>(
@@ -302,7 +313,9 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
         { method: 'POST', body: JSON.stringify({ phone: phone.trim() }) }
       );
       setOtpSent(true);
-      if (res.devPreviewOtp) setPreviewOtp(res.devPreviewOtp);
+      setOtp('');
+      setPreviewOtp(res.devPreviewOtp || null);
+      setResendCooldown(60);
       toast(res.message, 'info');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not send OTP.');
@@ -322,7 +335,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
       });
       setSession(res.token, res.user);
       toast(`Signed in as ${res.user.name}`, 'success');
-      navigate(getHomeRouteForRole(res.user.role));
+      navigate(getHomeRouteForUser(res.user));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Invalid OTP.');
     } finally {
@@ -470,7 +483,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
             {authTab === 'forgot'
               ? 'Request a one-time reset token and choose a new password.'
               : mode === 'register'
-              ? 'We will send a 6-digit verification code to confirm your email.'
+              ? 'We will send a 6-digit code first. Your account is created only after verification.'
               : 'Save addresses, track orders, and earn loyalty rewards.'}
           </p>
         </div>
@@ -751,7 +764,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
               disabled={submitting}
               className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] disabled:opacity-60 rounded-lg transition-colors"
             >
-              {submitting ? 'Please wait...' : mode === 'login' ? 'Sign in' : 'Create account & verify email'}
+              {submitting ? 'Please wait...' : mode === 'login' ? 'Sign in' : 'Verify email & create account'}
             </button>
           </form>
         ) : (
@@ -759,17 +772,21 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
             <input
               type="tel"
               required
+              disabled={otpSent}
               value={phone}
-              onChange={(e) => setPhone(e.target.value)}
+              onChange={(e) => {
+                setPhone(e.target.value);
+                setPreviewOtp(null);
+              }}
               placeholder="10-digit Indian mobile number"
-              className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+              className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 disabled:opacity-70"
             />
             {!otpSent ? (
               <button
                 type="button"
                 disabled={submitting}
                 onClick={handleRequestOtp}
-                className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] rounded-lg"
+                className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] disabled:opacity-60 rounded-lg"
               >
                 {submitting ? 'Sending...' : 'Send OTP'}
               </button>
@@ -782,28 +799,50 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
                 )}
                 <input
                   type="text"
-                  required
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="Your name (if new account)"
+                  placeholder="Your name (optional, for new accounts)"
                   className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
                 />
                 <input
                   type="text"
+                  inputMode="numeric"
                   required
                   maxLength={6}
                   value={otp}
-                  onChange={(e) => setOtp(e.target.value)}
+                  onChange={(e) => setOtp(e.target.value.replace(/\D/g, ''))}
                   placeholder="Enter 6-digit OTP"
                   className="w-full px-3.5 py-2.5 text-sm font-mono tracking-widest rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
                 />
                 <button
                   type="submit"
-                  disabled={submitting}
-                  className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] rounded-lg"
+                  disabled={submitting || otp.trim().length !== 6}
+                  className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#D9480F] hover:bg-[#C2410C] disabled:opacity-60 rounded-lg"
                 >
                   {submitting ? 'Verifying...' : 'Verify & Sign in'}
                 </button>
+                <div className="flex items-center justify-between pt-1 text-xs">
+                  <button
+                    type="button"
+                    disabled={submitting || resendCooldown > 0}
+                    onClick={handleRequestOtp}
+                    className="font-semibold text-[#D9480F] hover:underline disabled:text-zinc-400 disabled:no-underline"
+                  >
+                    {resendCooldown > 0 ? `Resend OTP (${resendCooldown}s)` : 'Resend OTP'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOtpSent(false);
+                      setOtp('');
+                      setPreviewOtp(null);
+                      setError('');
+                    }}
+                    className="text-zinc-500 hover:underline"
+                  >
+                    Change number
+                  </button>
+                </div>
               </>
             )}
             {error && <p className="text-xs text-red-700 dark:text-red-400">{error}</p>}
@@ -814,10 +853,10 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
           <div className="pt-4 border-t border-zinc-200 dark:border-zinc-800 space-y-2.5">
             <div className="flex items-center justify-between">
               <p className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                Quick Temp Preview Accounts
+                Quick Demo Accounts
               </p>
               <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
-                Preview Mode Only
+                Demo Sandbox
               </span>
             </div>
             <p className="text-[11px] text-zinc-500">

@@ -1,5 +1,11 @@
 export type UserRole = 'CUSTOMER' | 'RESTAURANT_OWNER' | 'DELIVERY_PARTNER' | 'SUPER_ADMIN';
 
+export interface PartnerInfo {
+  type: 'RESTAURANT' | 'DELIVERY';
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  businessName?: string;
+}
+
 export interface User {
   id: string;
   name: string;
@@ -8,6 +14,7 @@ export interface User {
   avatarUrl?: string;
   dateOfBirth?: string;
   role: UserRole;
+  partnerInfo?: PartnerInfo | null;
   isVerified: boolean;
   referralCode: string;
   loyaltyPoints: number;
@@ -18,6 +25,25 @@ export interface User {
     pushEnabled: boolean;
   };
   createdAt: string;
+}
+
+export function getPartnerTypeForUser(user?: User | null): 'RESTAURANT' | 'DELIVERY' | null {
+  if (!user) return null;
+  if (user.role === 'RESTAURANT_OWNER') return 'RESTAURANT';
+  if (user.role === 'DELIVERY_PARTNER') return 'DELIVERY';
+  if (user.role === 'CUSTOMER' && user.partnerInfo && user.partnerInfo.status !== 'REJECTED') {
+    return user.partnerInfo.type;
+  }
+  return null;
+}
+
+export function getHomeRouteForUser(user?: User | null): string {
+  if (!user) return '/';
+  if (user.role === 'SUPER_ADMIN') return '/admin';
+  const partnerType = getPartnerTypeForUser(user);
+  if (partnerType === 'RESTAURANT') return '/restaurant-dashboard';
+  if (partnerType === 'DELIVERY') return '/delivery-dashboard';
+  return '/';
 }
 
 export interface CustomizationOption {
