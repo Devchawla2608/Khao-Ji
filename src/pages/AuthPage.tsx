@@ -1,17 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Bike, MailCheck, Store, User as UserIcon } from 'lucide-react';
+import { MailCheck } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { ApiError, apiFetch } from '../lib/api';
 import { getHomeRouteForUser, type User } from '../lib/types';
-
-interface DemoAccountOption {
-  key: 'CUSTOMER' | 'RESTAURANT_OWNER' | 'DELIVERY_PARTNER';
-  label: string;
-  subtitle: string;
-  name: string;
-  email: string;
-  redirectTo: string;
-}
 
 export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
   const { navigate, setSession, toast } = useApp();
@@ -51,34 +42,6 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
   const [newPassword, setNewPassword] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [demoAccounts, setDemoAccounts] = useState<DemoAccountOption[]>([]);
-  const [launchingDemo, setLaunchingDemo] = useState<string | null>(null);
-
-  useEffect(() => {
-    apiFetch<{ available: boolean; accounts: DemoAccountOption[] }>('/api/auth/demo-availability')
-      .then((res) => {
-        if (res.available && Array.isArray(res.accounts)) setDemoAccounts(res.accounts);
-      })
-      .catch(() => {});
-  }, []);
-
-  const handleDemoSignIn = async (acct: DemoAccountOption) => {
-    setError('');
-    setLaunchingDemo(acct.key);
-    try {
-      const res = await apiFetch<{ token: string; user: User; redirectTo: string }>(
-        '/api/auth/demo-session',
-        { method: 'POST', body: JSON.stringify({ role: acct.key }) }
-      );
-      setSession(res.token, res.user);
-      toast(`Previewing ${acct.label} dashboard as ${res.user.name}`, 'success');
-      navigate(res.redirectTo || getHomeRouteForUser(res.user));
-    } catch (err) {
-      toast(err instanceof Error ? err.message : 'Unable to start demo session', 'error');
-    } finally {
-      setLaunchingDemo(null);
-    }
-  };
 
   useEffect(() => {
     if (resendCooldown <= 0) return;
@@ -847,55 +810,6 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
             )}
             {error && <p className="text-xs text-red-700 dark:text-red-400">{error}</p>}
           </form>
-        )}
-
-        {demoAccounts.length > 0 && (
-          <div className="pt-4 border-t border-zinc-200 dark:border-zinc-800 space-y-2.5">
-            <div className="flex items-center justify-between">
-              <p className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                Quick Demo Accounts
-              </p>
-              <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
-                Demo Sandbox
-              </span>
-            </div>
-            <p className="text-[11px] text-zinc-500">
-              Jump directly into each dashboard with preloaded sample orders, reviews, and live tracking:
-            </p>
-            <div className="space-y-2">
-              {demoAccounts.map((acct) => {
-                const Icon =
-                  acct.key === 'RESTAURANT_OWNER'
-                    ? Store
-                    : acct.key === 'DELIVERY_PARTNER'
-                    ? Bike
-                    : UserIcon;
-                return (
-                  <button
-                    key={acct.key}
-                    type="button"
-                    disabled={launchingDemo !== null}
-                    onClick={() => handleDemoSignIn(acct)}
-                    className="w-full p-3 rounded-xl border border-zinc-200 dark:border-zinc-800 hover:border-[#D9480F] hover:bg-orange-50/40 dark:hover:bg-orange-950/20 text-left flex items-center justify-between gap-3 transition-colors disabled:opacity-60"
-                  >
-                    <div className="flex items-start gap-2.5 min-w-0">
-                      <Icon className="w-4 h-4 text-[#D9480F] mt-0.5 shrink-0" />
-                      <div className="min-w-0">
-                        <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-                          {acct.label}{' '}
-                          <span className="font-normal text-zinc-500">· {acct.email}</span>
-                        </p>
-                        <p className="text-[11px] text-zinc-500 truncate">{acct.subtitle}</p>
-                      </div>
-                    </div>
-                    <span className="text-[11px] font-semibold text-[#D9480F] shrink-0">
-                      {launchingDemo === acct.key ? 'Opening…' : 'Open →'}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
         )}
 
         <div className="pt-4 border-t border-zinc-200 dark:border-zinc-800 text-center text-sm text-zinc-600 dark:text-zinc-400">

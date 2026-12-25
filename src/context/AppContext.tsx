@@ -48,6 +48,8 @@ interface AppContextValue {
   clearCart: () => Promise<void>;
   cartDrawerOpen: boolean;
   setCartDrawerOpen: (open: boolean) => void;
+  locationModalOpen: boolean;
+  setLocationModalOpen: (open: boolean) => void;
   pendingReplace: PendingCartAdd | null;
   confirmReplaceCart: () => Promise<void>;
   cancelReplaceCart: () => void;
@@ -94,6 +96,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [cart, setCart] = useState<CartState>(EMPTY_CART);
   const [cartDrawerOpen, setCartDrawerOpen] = useState(false);
+  const [locationModalOpen, setLocationModalOpen] = useState(false);
   const [pendingReplace, setPendingReplace] = useState<PendingCartAdd | null>(null);
   const [favorites, setFavorites] = useState<{ restaurants: string[]; dishes: string[] }>({
     restaurants: [],
@@ -428,6 +431,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         clearCart,
         cartDrawerOpen,
         setCartDrawerOpen,
+        locationModalOpen,
+        setLocationModalOpen,
         pendingReplace,
         confirmReplaceCart,
         cancelReplaceCart: () => setPendingReplace(null),

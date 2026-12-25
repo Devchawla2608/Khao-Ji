@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import {
+  BadgePercent,
   Bike,
+  Compass,
   Heart,
   Home,
   LocateFixed,
@@ -9,6 +11,7 @@ import {
   Minus,
   Moon,
   Plus,
+  ReceiptText,
   Search,
   ShoppingBag,
   Store,
@@ -34,6 +37,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
     cart,
     cartDrawerOpen,
     setCartDrawerOpen,
+    locationModalOpen,
+    setLocationModalOpen,
     updateCartQty,
     clearCart,
     pendingReplace,
@@ -46,7 +51,6 @@ export function Layout({ children }: { children: React.ReactNode }) {
     mapsQuotaExceeded,
   } = useApp();
 
-  const [locationModalOpen, setLocationModalOpen] = useState(false);
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const totalItems = cart.items.reduce((sum, i) => sum + i.quantity, 0);
 
@@ -76,6 +80,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
   const isActive = (href: string) =>
     href === '/' ? path === '/' : path.startsWith(href);
+  const isMobileHomeHero = !isPartner && (path === '/' || path === '');
 
   return (
     <div className="min-h-screen flex flex-col bg-[#FAFAFA] text-zinc-900 dark:bg-[#0F0F12] dark:text-zinc-100 transition-colors">
@@ -115,8 +120,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
         </div>
       )}
 
-      {/* Strict 3-Zone Top Bar Contract */}
-      <header className="sticky top-0 z-40 h-16 bg-white/95 dark:bg-[#0F0F12]/95 backdrop-blur border-b border-zinc-200 dark:border-zinc-800">
+      {/* Strict 3-Zone Top Bar Contract (hidden on mobile customer home where the integrated hero header sits) */}
+      <header className={`${isMobileHomeHero ? 'hidden md:block ' : ''}sticky top-0 z-40 h-16 bg-white/95 dark:bg-[#0F0F12]/95 backdrop-blur border-b border-zinc-200 dark:border-zinc-800`}>
         <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-8">
           {/* Zone 1: Single text element wordmark */}
           <button
@@ -174,7 +179,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
       </header>
 
       {/* Contextual utility strip — partner mode shows role badge & account; customer mode shows location/search/saved */}
-      <div className="bg-white dark:bg-[#141418] border-b border-zinc-200/80 dark:border-zinc-800/80">
+      <div className={`${isMobileHomeHero ? 'hidden md:block ' : ''}bg-white dark:bg-[#141418] border-b border-zinc-200/80 dark:border-zinc-800/80`}>
         {isPartner ? (
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-11 flex items-center justify-between gap-4 text-xs sm:text-sm">
             <span className="inline-flex items-center gap-2 font-medium text-[#D9480F]">
@@ -272,7 +277,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
       </div>
 
       {/* Main Content */}
-      <main className="flex-1 w-full pb-16 md:pb-0">{children}</main>
+      <main className={`flex-1 w-full ${isPartner ? 'pb-16 md:pb-0' : 'pb-24 md:pb-0'}`}>{children}</main>
 
       {/* Footer (compact for partners; full discovery footer for customers) */}
       {isPartner ? (
@@ -292,7 +297,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
           </div>
         </footer>
       ) : (
-        <footer className="mt-16 border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#141418]">
+        <footer className={`${isMobileHomeHero ? 'hidden md:block ' : ''}mt-16 border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#141418]`}>
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-8">
             <div>
               <p className="font-display text-xl font-bold text-zinc-900 dark:text-white">Khao Ji</p>
@@ -380,45 +385,82 @@ export function Layout({ children }: { children: React.ReactNode }) {
         </footer>
       )}
 
-      {/* Mobile Bottom Nav */}
-      <nav
-        aria-label="Mobile"
-        className={`md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-white dark:bg-[#141418] border-t border-zinc-200 dark:border-zinc-800 grid ${
-          isPartner ? 'grid-cols-2' : 'grid-cols-4'
-        } text-[11px] font-medium`}
-      >
-        {(isPartner
-          ? [
-              {
-                label: partnerType === 'RESTAURANT' ? 'Kitchen' : 'Delivery',
-                href: partnerHome,
-                Icon: partnerType === 'RESTAURANT' ? Store : Bike,
-              },
-              { label: 'Account', href: '/profile', Icon: UserIcon },
-            ]
-          : [
-              { label: 'Home', href: '/', Icon: Home },
-              { label: 'Explore', href: '/restaurants', Icon: Search },
-              { label: 'Orders', href: '/orders', Icon: ShoppingBag },
-              { label: 'Account', href: user ? '/profile' : '/login', Icon: UserIcon },
-            ]
-        ).map(({ label, href, Icon }) => {
-          const active = isActive(href);
-          return (
-            <button
-              key={href}
-              type="button"
-              onClick={() => navigate(href)}
-              className={`flex flex-col items-center justify-center gap-0.5 ${
-                active ? 'text-[#D9480F]' : 'text-zinc-500 dark:text-zinc-400'
-              }`}
-            >
-              <Icon className="w-4 h-4" />
-              <span>{label}</span>
-            </button>
-          );
-        })}
-      </nav>
+      {/* Mobile Bottom Nav — Floating pill bar for customers; standard bar for partners */}
+      {isPartner ? (
+        <nav
+          aria-label="Mobile"
+          className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-white dark:bg-[#141418] border-t border-zinc-200 dark:border-zinc-800 grid grid-cols-2 text-[11px] font-medium"
+        >
+          {[
+            {
+              label: partnerType === 'RESTAURANT' ? 'Kitchen' : 'Delivery',
+              href: partnerHome,
+              Icon: partnerType === 'RESTAURANT' ? Store : Bike,
+            },
+            { label: 'Account', href: '/profile', Icon: UserIcon },
+          ].map(({ label, href, Icon }) => {
+            const active = isActive(href);
+            return (
+              <button
+                key={href}
+                type="button"
+                onClick={() => navigate(href)}
+                className={`flex flex-col items-center justify-center gap-0.5 ${
+                  active ? 'text-[#D9480F]' : 'text-zinc-500 dark:text-zinc-400'
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      ) : (
+        <nav
+          aria-label="Mobile"
+          className="md:hidden fixed bottom-3 inset-x-3 z-40 flex items-center justify-center gap-2.5 pointer-events-none"
+        >
+          <button
+            type="button"
+            onClick={() => setCartDrawerOpen(true)}
+            aria-label={totalItems > 0 ? `Open cart with ${totalItems} items` : 'Open cart'}
+            className="pointer-events-auto relative w-[54px] h-[54px] rounded-full shrink-0 flex items-center justify-center text-white bg-gradient-to-br from-[#F97316] via-[#D9480F] to-[#9A3412] border border-white/25 shadow-[0_8px_24px_rgba(217,72,15,0.45)] active:scale-95 transition-transform"
+          >
+            <ShoppingBag className="w-5 h-5" />
+            {totalItems > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[20px] h-5 px-1 rounded-full bg-white text-[#D9480F] text-[11px] font-bold font-mono tabular-nums flex items-center justify-center shadow">
+                {totalItems}
+              </span>
+            )}
+          </button>
+
+          <div className="pointer-events-auto flex-1 max-w-[330px] h-[54px] px-1.5 rounded-full bg-zinc-900/92 dark:bg-[#191B20]/92 backdrop-blur-xl border border-white/12 shadow-[0_12px_32px_rgba(0,0,0,0.42)] grid grid-cols-4 items-center gap-0.5">
+            {[
+              { label: 'Delivery', href: '/', Icon: Home },
+              { label: 'History', href: '/orders', Icon: ReceiptText },
+              { label: 'Explore', href: '/restaurants', Icon: Compass },
+              { label: 'Offers', href: '/offers', Icon: BadgePercent },
+            ].map(({ label, href, Icon }) => {
+              const active = isActive(href);
+              return (
+                <button
+                  key={href}
+                  type="button"
+                  onClick={() => navigate(href)}
+                  className={`h-[44px] rounded-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-white/14 text-white'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <Icon className={`w-4 h-4 ${active ? 'text-[#FB923C]' : ''}`} />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+      )}
 
       {/* Slide-Over Cart Drawer (customers only) */}
       {!isPartner && cartDrawerOpen && (
